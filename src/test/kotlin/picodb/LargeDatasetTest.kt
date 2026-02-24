@@ -23,12 +23,13 @@ private class BigRepository private constructor(log: AppendOnlyLog) :
 }
 
 class LargeDatasetTest {
+    // current runtime ~15s
     @Test
-    fun `scan 1k no OOM and correct`() = runTest(timeout = 15.seconds) {
+    fun `scan, no OOM and correct`() = runTest(timeout = 30.seconds) {
         val dir = createTempDirectory("picodb-large-")
         val repo = BigRepository.create(dir)
 
-        val total = 1_000
+        val total = 10_000
         // Initial writes
         for (i in 0 until total) {
             repo.put(BigEntity(id = i.toString(), value = i))

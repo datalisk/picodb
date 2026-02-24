@@ -49,10 +49,15 @@ class AppendOnlyLogTest {
 
         val rec1 = LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("name", "Alice") })
         log.append(rec1)
-        
+
         // Manually append an incomplete line
-        Files.writeString(logPath, "{\"op\": \"PUT\", \"id\": \"2\", ", StandardCharsets.UTF_8, StandardOpenOption.APPEND)
-        
+        Files.writeString(
+            logPath,
+            "{\"op\": \"PUT\", \"id\": \"2\", ",
+            StandardCharsets.UTF_8,
+            StandardOpenOption.APPEND
+        )
+
         // Read should ignore the last incomplete line
         val records = log.readRecords().toList()
         assertEquals(1, records.size)
@@ -79,7 +84,12 @@ class AppendOnlyLogTest {
         }
         log.close()
         repeat(10) {
-            log.append(LogRecord(Operation.PUT, id = (it + 10).toString(), data = buildJsonObject { put("n", it + 10) }))
+            log.append(
+                LogRecord(
+                    Operation.PUT,
+                    id = (it + 10).toString(),
+                    data = buildJsonObject { put("n", it + 10) })
+            )
         }
         val records = log.readRecords().toList()
         assertEquals(20, records.size)
@@ -128,5 +138,69 @@ class AppendOnlyLogTest {
 
         val backups = dir.listDirectoryEntries("user.ndjson.*.bak")
         assertEquals(2, backups.size)
+    }
+
+    @Test
+    fun `batch append preserves order and is durable`() = runTest {
+        val dir = createTempDirectory("picodb-batch-")
+        val log = AppendOnlyLog(dir, entityClassName = "User")
+
+        val records = (1..100).map {
+            LogRecord(Operation.PUT, id = it.toString(), data = buildJsonObject { put("val", it) })
+        }
+
+        log.appendBatch(records)
+
+        // Verify all records exist in order
+        val read = log.readRecords().toList()
+        assertEquals(100, read.size)
+        for (i in 0 until 100) {
+            assertEquals((i + 1).toString(), read[i].id)
+        }
+
+        // Close and reopen to verify durability
+        log.close()
+        val log2 = AppendOnlyLog(dir, entityClassName = "User")
+        val read2 = log2.readRecords().toList()
+        assertEquals(100, read2.size)
+        assertEquals(read, read2)
+    }
+
+    @Test
+    fun `durability across close and reopen`() = runTest {
+        val dir = createTempDirectory("picodb-durability-")
+        val log = AppendOnlyLog(dir, entityClassName = "User")
+
+        val rec = LogRecord(Operation.PUT, id = "dur1", data = buildJsonObject { put("status", "ok") })
+        log.append(rec)
+
+        // Close log and reopen
+        log.close()
+        val log2 = AppendOnlyLog(dir, entityClassName = "User")
+        val records = log2.readRecords().toList()
+
+        assertEquals(1, records.size)
+        assertEquals("dur1", records[0].id)
+    }
+
+    @Test
+    fun `corruption handling logs warning and stops reading`() = runTest {
+        val dir = createTempDirectory("picodb-corruption-")
+        val log = AppendOnlyLog(dir, entityClassName = "User")
+
+        log.append(LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("v", 1) }))
+        log.append(LogRecord(Operation.PUT, id = "2", data = buildJsonObject { put("v", 2) }))
+
+        val logPath = dir / "user.ndjson"
+        val content = Files.readAllLines(logPath, StandardCharsets.UTF_8)
+
+        // Corrupt second record line (line 2 is index 2 if line 0 is header)
+        val corruptedContent = content.toMutableList()
+        corruptedContent[2] = corruptedContent[2].substring(0, corruptedContent[2].length / 2)
+        Files.write(logPath, corruptedContent, StandardCharsets.UTF_8)
+
+        val records = log.readRecords().toList()
+        assertEquals(1, records.size)
+        assertEquals("1", records[0].id)
     }
 }

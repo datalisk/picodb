@@ -59,7 +59,7 @@ Rules:
 * No pretty printing
 * Serialization uses `kotlinx.serialization`.
 
-implement
+## TODOs
 
 - indexes
 - real app entities e.g. SecurityQuoteRepository (for e.g. stocks,...) with (ISIN, ticker symbol, exchange, quote)

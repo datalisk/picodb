@@ -18,20 +18,21 @@ import java.time.Instant
 import kotlin.io.path.*
 
 /**
- * Persistent storage for entities using an append-only log format (NDJSON).
+ * Persistent NDJSON storage for entities.
  *
- * Design constraints:
- * - Append-only: all writes are appended to the log; no in-place mutations.
- * - Log is the source of truth: the sequence of operations defines the current state.
- * - Performance: optimized for durability and simplicity; runtime performance is secondary.
- * - Inspectability: storage format is human-readable NDJSON.
+ * ### Crash Safety
+ * - **Append-only**: All operations (PUT, DELETE) are appended to the end of the log.
+ * - **Durability**: Every record or batch is followed by an explicit `fsync` (`channel.force(true)`).
+ * - **Last-write-wins**: The final state of an entity is determined by its last occurrence in the log.
+ * - **Compaction**: Uses a write-ahead temp file and atomic moves to ensure consistency.
+ * - **Corruption**: If a malformed line is encountered, the reader logs a warning and stops.
  */
 class AppendOnlyLog(
     private val dirPath: Path,
     private val entityClassName: String,
 ) : Closeable {
     companion object {
-        private const val CURRENT_VERSION = 0
+        private const val LOG_FORMAT_VERSION = 0
         private val CHARSET = StandardCharsets.UTF_8
         private const val NEWLINE = "\n"
     }
@@ -47,15 +48,28 @@ class AppendOnlyLog(
             dirPath.createDirectories()
         }
         if (!path.exists()) {
-            writeHeader(path, StandardOpenOption.CREATE, StandardOpenOption.DSYNC)
+            logger.info("Initializing new log file for {}: {}", entityClassName, path)
+            writeHeader(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
         } else {
             // Check version
             val firstLine = Files.newBufferedReader(path, CHARSET).use { it.readLine() }
             if (firstLine != null) {
-                val header = json.parseToJsonElement(firstLine).jsonObject
-                val fileVersion = header["version"]?.jsonPrimitive?.content?.toInt()
-                if (fileVersion != CURRENT_VERSION) {
-                    throw IllegalStateException("Log file version $fileVersion is unsupported")
+                try {
+                    val header = json.parseToJsonElement(firstLine).jsonObject
+                    val fileLogVersion = header["logVersion"]?.jsonPrimitive?.content?.toInt()
+                        ?: header["version"]?.jsonPrimitive?.content?.toInt() // Compatibility with old version
+                    if (fileLogVersion != LOG_FORMAT_VERSION) {
+                        logger.warn(
+                            "Log format version mismatch for {}. Expected version {}, found {}",
+                            entityClassName,
+                            LOG_FORMAT_VERSION,
+                            fileLogVersion
+                        )
+                        throw IllegalStateException("Log file version $fileLogVersion is unsupported")
+                    }
+                } catch (e: Exception) {
+                    logger.warn("Failed to parse header for {}: {}", path, e.message)
+                    throw IllegalStateException("Malformed log header in $path", e)
                 }
             }
         }
@@ -63,25 +77,58 @@ class AppendOnlyLog(
 
     private fun writeHeader(targetPath: Path, vararg options: StandardOpenOption) {
         val header = buildJsonObject {
-            put("version", CURRENT_VERSION)
+            put("logVersion", LOG_FORMAT_VERSION)
             put("entity", entityClassName)
+            put("dataVersion", 0)
+            put("createdAt", Instant.now().toString())
         }
         val headerLine = json.encodeToString(header) + NEWLINE
         Files.writeString(targetPath, headerLine, CHARSET, *options)
+
+        // If writing to a new channel-based target, we should ensure it's synced if it's the main path
+        // But writeHeader is used for new files via Files.writeString which doesn't give us a channel easily
+        // and it's called during init or compaction. In compaction we handle sync separately.
     }
 
     private fun getChannel(): FileChannel {
-        return channel ?: FileChannel.open(
+        val currentChannel = channel
+        if (currentChannel != null && currentChannel.isOpen) {
+            return currentChannel
+        }
+        return FileChannel.open(
             path,
             StandardOpenOption.APPEND,
-            StandardOpenOption.DSYNC
+            StandardOpenOption.WRITE
         ).also { channel = it }
     }
 
-    suspend fun append(record: LogRecord) = mutex.withLock {
+    /**
+     * Appends a single record to the log and forces a disk sync.
+     */
+    suspend fun append(record: LogRecord) = appendBatch(listOf(record))
+
+    /**
+     * Appends a batch of records to the log and forces a single disk sync at the end.
+     * Ordering is preserved.
+     */
+    suspend fun appendBatch(records: List<LogRecord>) = mutex.withLock {
+        if (records.isEmpty()) return@withLock
+
         withContext(Dispatchers.IO) {
-            val line = json.encodeToString(record) + NEWLINE
-            getChannel().write(ByteBuffer.wrap(line.toByteArray(CHARSET)))
+            val ch = getChannel()
+            logger.debug("Appending batch of {} records to {}", records.size, entityClassName)
+
+            for (record in records) {
+                val line = json.encodeToString(record) + NEWLINE
+                val bytes = line.toByteArray(CHARSET)
+                val buffer = ByteBuffer.wrap(bytes)
+
+                while (buffer.hasRemaining()) {
+                    ch.write(buffer)
+                }
+            }
+            // Explicit fsync after writing all records in the batch
+            ch.force(true)
         }
     }
 
@@ -90,32 +137,53 @@ class AppendOnlyLog(
         channel = null
     }
 
+    /**
+     * Reads all records from the log sequentially.
+     * Stops and logs a warning if a corrupted or incomplete line is encountered.
+     */
     fun readRecords(): Sequence<LogRecord> {
         if (!path.exists()) return emptySequence()
 
         return sequence {
+            var offset = 0L
             Files.newBufferedReader(path, CHARSET).use { reader ->
                 // Skip header line
-                reader.readLine() ?: return@use
+                val header = reader.readLine() ?: return@use
+                offset += header.toByteArray(CHARSET).size + 1 // +1 for newline
+
                 while (true) {
                     val line = reader.readLine() ?: break
-                    if (line.isBlank()) continue
-                    try {
-                        yield(json.decodeFromString<LogRecord>(line))
-                    } catch (e: Exception) {
-                        logger.warn(
-                            "Corrupted or incomplete log entry detected; stopping scan for {}: {}",
-                            path.fileName,
-                            e.message
-                        )
-                        break
+                    val lineBytes = line.toByteArray(CHARSET)
+                    if (line.isNotBlank()) {
+                        try {
+                            yield(json.decodeFromString<LogRecord>(line))
+                        } catch (e: Exception) {
+                            logger.warn(
+                                "Corrupted or incomplete log entry detected at offset {} for {}: {}",
+                                offset,
+                                path.fileName,
+                                e.message
+                            )
+                            break
+                        }
                     }
+                    offset += lineBytes.size + 1 // +1 for newline
                 }
             }
         }
     }
 
+    /**
+     * Performs a manual compaction of the log.
+     * 1. Collects the latest state of all entities.
+     * 2. Writes the latest state to a temporary file.
+     * 3. Syncs and closes the temporary file.
+     * 4. Atomically moves the current log to a backup file.
+     * 5. Atomically moves the temporary file to the main log path.
+     * 6. Cleans up old backup files.
+     */
     suspend fun compact(keepBackups: Int = 3) = mutex.withLock {
+        logger.info("Starting compaction for {}", entityClassName)
         val state = mutableMapOf<String, LogRecord>()
         readRecords().forEach { record ->
             state[record.id] = record
@@ -123,33 +191,53 @@ class AppendOnlyLog(
 
         val tempPath = dirPath / "${path.name}.tmp"
         try {
-            writeHeader(tempPath, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)
+            // 1. Write temp file with header
+            writeHeader(
+                tempPath,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING
+            )
 
-            Files.newBufferedWriter(tempPath, CHARSET, StandardOpenOption.APPEND).use { writer ->
+            // 2. Write records to temp file using a channel for explicit sync
+            FileChannel.open(tempPath, StandardOpenOption.APPEND, StandardOpenOption.WRITE).use { tempChannel ->
                 state.values.filter { it.op == Operation.PUT }.forEach { record ->
-                    writer.write(json.encodeToString(record))
-                    writer.write(NEWLINE)
+                    val line = json.encodeToString(record) + NEWLINE
+                    val buffer = ByteBuffer.wrap(line.toByteArray(CHARSET))
+                    while (buffer.hasRemaining()) {
+                        tempChannel.write(buffer)
+                    }
                 }
+                // 3. Force temp file to disk before moving
+                tempChannel.force(true)
             }
 
-            // Close current channel before replacing file
+            // 4. Close current channel before replacing file
             close()
 
-            // Backup existing file
+            // 5. Atomic move original -> backup
             val timestamp = Instant.now().toString().replace(":", "-")
             val backupPath = dirPath / "${path.name}.$timestamp.bak"
             Files.move(path, backupPath, StandardCopyOption.ATOMIC_MOVE)
 
-            // Move temp to main
+            // 6. Atomic move temp -> main
             Files.move(tempPath, path, StandardCopyOption.ATOMIC_MOVE)
 
-            // Keep n last files as backup
+            logger.info("Compaction finished for {}. Created backup: {}", entityClassName, backupPath.fileName)
+
+            // 7. Keep n last files as backup
             val backups = dirPath.listDirectoryEntries("${path.name}.*.bak")
                 .sortedByDescending { it.getLastModifiedTime() }
 
             if (backups.size > keepBackups) {
-                backups.drop(keepBackups).forEach { Files.deleteIfExists(it) }
+                backups.drop(keepBackups).forEach {
+                    logger.debug("Deleting old backup: {}", it.fileName)
+                    Files.deleteIfExists(it)
+                }
             }
+        } catch (e: Exception) {
+            logger.error("Compaction failed for {}: {}", entityClassName, e.message, e)
+            throw e
         } finally {
             Files.deleteIfExists(tempPath)
         }
