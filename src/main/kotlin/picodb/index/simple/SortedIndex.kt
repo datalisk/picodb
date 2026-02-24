@@ -13,7 +13,7 @@ open class SortedIndex<ENTITY : Entity, KEY>(
 
     protected val index = TreeMap<KEY, MutableSet<String>>()
 
-    override fun onPut(entity: ENTITY) {
+    override fun onPut(entity: ENTITY, offset: Long) {
         val key = keyExtractor(entity)
         if (key != null) {
             index.getOrPut(key) { mutableSetOf() }.add(entity.id)

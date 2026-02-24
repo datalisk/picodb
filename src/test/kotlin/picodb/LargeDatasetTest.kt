@@ -24,8 +24,6 @@ private class BigRepository private constructor(log: AppendOnlyStorage) :
             return BigRepository(AppendOnlyStorage(dirPath, "BigEntity"))
         }
     }
-
-    fun getPrimaryIndexSize() = getIndexSize()
 }
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)

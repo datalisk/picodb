@@ -3,9 +3,9 @@ package picodb
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.serializer
 import org.slf4j.LoggerFactory
 import picodb.index.IndexBuilder
+import picodb.index.PrimaryIndex
 import picodb.index.SecondaryIndex
 import picodb.storage.AppendOnlyStorage
 import picodb.storage.LogRecord
@@ -21,25 +21,22 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
 ) : CrudRepository<ENTITY_TYPE> {
     protected val json = Json { encodeDefaults = true }
     private val logger = LoggerFactory.getLogger(javaClass)
-    private val primaryIndex: MutableMap<String, Long>
+    private val primaryIndex: PrimaryIndex
 
     init {
         logger.info("Initializing repository for {}", storage)
-        val result = IndexBuilder.buildPrimaryIndex(storage.readRecordsWithOffset())
-        primaryIndex = result.index
-        logger.info("Index rebuild finished in {}ms. Indexed live entities: {}", result.durationMs, primaryIndex.size)
 
-        // init secondary indices
-        val secondaryResult =
-            IndexBuilder.initSecondaryIndices(storage, primaryIndex, secondaryIndices, serializer, json)
-        if (secondaryIndices.isNotEmpty()) {
-            logger.info(
-                "Rebuilt {} secondary indices for {} live entities in {}ms",
-                secondaryIndices.size,
-                secondaryResult.count,
-                secondaryResult.durationMs
-            )
-        }
+        primaryIndex = IndexBuilder.createPrimaryIndex(storage.readRecordsWithOffset())
+
+        IndexBuilder.initSecondaryIndices(
+            recordsWithOffset = storage.readRecordsWithOffsetAt(primaryIndex.values),
+            secondaryIndices = secondaryIndices,
+            decoder = ::decode
+        )
+    }
+
+    protected fun decode(elem: JsonElement): ENTITY_TYPE {
+        return json.decodeFromJsonElement(serializer, elem)
     }
 
     override suspend fun put(entity: ENTITY_TYPE) {
@@ -48,20 +45,22 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
 
     override suspend fun putAll(entities: List<ENTITY_TYPE>) {
         if (entities.isEmpty()) return
+
         val startTime = System.currentTimeMillis()
-        val records = entities.map { entity ->
+
+        val offsets = storage.appendBatch(entities.map { entity ->
             val elem: JsonElement = json.encodeToJsonElement(serializer, entity)
             LogRecord(Operation.PUT, id = entity.id, data = elem)
-        }
-        val offsets = storage.appendBatch(records)
+        })
+
+        // update indices
         for (i in entities.indices) {
             val e = entities[i]
-            primaryIndex[e.id] = offsets[i]
+            val offset = offsets[i]
+            primaryIndex.onPut(e, offset)
+            for (idx in secondaryIndices) idx.onPut(e, offset)
         }
-        // update secondary indices after append to maintain deterministic order
-        if (secondaryIndices.isNotEmpty()) {
-            for (e in entities) for (idx in secondaryIndices) idx.onPut(e)
-        }
+
         val duration = System.currentTimeMillis() - startTime
         logger.debug("PUT_ALL count={} finished in {}ms", entities.size, duration)
     }
@@ -69,7 +68,7 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
     override suspend fun findById(id: String): ENTITY_TYPE? {
         val offset = primaryIndex[id] ?: return null
         val record = storage.readRecordAt(offset)
-        return record.data?.let { json.decodeFromJsonElement(serializer, it) }
+        return record.data?.let { decode(it) }
     }
 
     override suspend fun delete(id: String) {
@@ -79,19 +78,20 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
     override suspend fun deleteAll(ids: List<String>) {
         if (ids.isEmpty()) return
         logger.debug("DELETE_ALL count={}", ids.size)
-        val existing = ids.mapNotNull { id ->
-            val e = findById(id)
-            if (e != null) id to e else null
-        }.toMap()
-        val records = ids.map { id ->
+
+        val offsetsToFetch = ids.mapNotNull { primaryIndex[it] }
+
+        val existingEntities = storage.readRecordsAt(offsetsToFetch).mapNotNull { record ->
+            record.data?.let { decode(it) }
+        }.toList()
+
+        storage.appendBatch(ids.map { id ->
             LogRecord(Operation.DELETE, id = id, data = null)
-        }
-        storage.appendBatch(records)
-        for (id in ids) {
-            primaryIndex.remove(id)
-        }
-        if (secondaryIndices.isNotEmpty()) {
-            for ((_, e) in existing) for (idx in secondaryIndices) idx.onDelete(e)
+        })
+
+        for (e in existingEntities) {
+            primaryIndex.onDelete(e)
+            for (idx in secondaryIndices) idx.onDelete(e)
         }
     }
 
@@ -104,7 +104,7 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
                 for (record in records) {
                     val elem = record.data
                     if (elem != null) {
-                        val entity = json.decodeFromJsonElement(serializer, elem)
+                        val entity = decode(elem)
                         yield(entity)
                         yieldCount++
                     }
@@ -120,6 +120,6 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
         storage.close()
     }
 
-    protected fun getIndexSize(): Int = primaryIndex.size
+    fun getPrimaryIndexSize(): Int = primaryIndex.size
 
 }

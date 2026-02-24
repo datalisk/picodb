@@ -2,21 +2,14 @@ package picodb.index
 
 import picodb.Entity
 
-interface SecondaryIndex<ENTITY : Entity, KEY : Any> {
-
-    /**
-     * Called when an entity is put into the repository.
-     */
-    fun onPut(entity: ENTITY)
-
-    /**
-     * Called when an entity is deleted from the repository.
-     */
-    fun onDelete(entity: ENTITY)
+/**
+ * A secondary index that maps an entity's key to a set of entity IDs.
+ */
+interface SecondaryIndex<ENTITY : Entity, KEY : Any> : Index<ENTITY> {
 
     /**
      * Finds all entity IDs that match the given key.
      */
     fun findEquals(key: KEY): Set<String>
-}
 
+}

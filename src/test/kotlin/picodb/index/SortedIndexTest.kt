@@ -16,7 +16,7 @@ class SortedIndexTest {
         val c = E2("3", "c", 25)
         val d = E2("4", "d", 35)
 
-        listOf(a, b, c, d).forEach(idx::onPut)
+        listOf(a, b, c, d).forEach { idx.onPut(it, 0) }
 
         assertEquals(setOf("2"), idx.findEquals(20))
         assertEquals(setOf("1", "2", "3"), idx.findRange(10, 25))

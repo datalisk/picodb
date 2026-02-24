@@ -15,9 +15,9 @@ class HashIndexTest {
         val e2 = E("2", "A")
         val e3 = E("3", "B")
 
-        idx.onPut(e1)
-        idx.onPut(e2)
-        idx.onPut(e3)
+        idx.onPut(e1, 0)
+        idx.onPut(e2, 0)
+        idx.onPut(e3, 0)
 
         assertEquals(setOf("1", "2"), idx.findEquals("A"))
         assertEquals(setOf("3"), idx.findEquals("B"))

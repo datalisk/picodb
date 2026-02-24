@@ -1,48 +1,47 @@
 package picodb.index
 
+import org.slf4j.LoggerFactory
 import picodb.storage.LogRecord
 import picodb.storage.Operation
 
-data class BuildResult<T>(val index: T, val durationMs: Long)
-
-data class SecondaryIndexInitResult(val count: Int, val durationMs: Long)
-
 object IndexBuilder {
 
-    fun buildPrimaryIndex(
+    private val logger = LoggerFactory.getLogger(javaClass)
+
+    fun createPrimaryIndex(
         records: Sequence<Pair<Long, LogRecord>>
-    ): BuildResult<MutableMap<String, Long>> {
+    ): PrimaryIndex {
         val startTime = System.currentTimeMillis()
-        val index = mutableMapOf<String, Long>()
+        val index = PrimaryIndex()
         for ((offset, record) in records) {
             when (record.op) {
-                Operation.PUT -> index[record.id] = offset
+                Operation.PUT -> index.onPut(object : picodb.Entity {
+                    override val id: String = record.id
+                }, offset)
                 Operation.DELETE -> index.remove(record.id)
             }
         }
         val duration = System.currentTimeMillis() - startTime
-        return BuildResult(index, duration)
+        logger.info("Primary index created in {}ms. Indexed live entities: {}", duration, index.size)
+        return index
     }
 
     fun <ENTITY_TYPE : picodb.Entity> initSecondaryIndices(
-        storage: picodb.storage.AppendOnlyStorage,
-        primaryIndex: Map<String, Long>,
+        recordsWithOffset: Sequence<Pair<Long, LogRecord>>,
         secondaryIndices: List<SecondaryIndex<ENTITY_TYPE, *>>,
-        serializer: kotlinx.serialization.KSerializer<ENTITY_TYPE>,
-        json: kotlinx.serialization.json.Json
-    ): SecondaryIndexInitResult {
-        if (secondaryIndices.isEmpty()) return SecondaryIndexInitResult(0, 0)
+        decoder: (kotlinx.serialization.json.JsonElement) -> ENTITY_TYPE
+    ) {
+        if (secondaryIndices.isEmpty()) return
         val start = System.currentTimeMillis()
-        val records = storage.readRecordsAt(primaryIndex.values)
         var count = 0
-        for (record in records) {
+        for ((offset, record) in recordsWithOffset) {
             val elem = record.data ?: continue
-            val entity = json.decodeFromJsonElement(serializer, elem)
-            for (idx in secondaryIndices) idx.onPut(entity)
+            val entity = decoder(elem)
+            for (idx in secondaryIndices) idx.onPut(entity, offset)
             count++
         }
         val duration = System.currentTimeMillis() - start
-        return SecondaryIndexInitResult(count, duration)
+        logger.info("Initialized {} secondary indices for {} live entities in {}ms", secondaryIndices.size, count, duration)
     }
 
 }

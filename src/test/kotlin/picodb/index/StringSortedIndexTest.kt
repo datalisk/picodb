@@ -16,7 +16,7 @@ class StringSortedIndexTest {
         val c = SE("3", "Banana")
         val d = SE("4", "App")
 
-        listOf(a, b, c, d).forEach(idx::onPut)
+        listOf(a, b, c, d).forEach { idx.onPut(it, 0) }
 
         assertEquals(setOf("1", "2", "4"), idx.findPrefix("App"))
         assertEquals(setOf("1", "2", "4"), idx.findPrefix("A"))

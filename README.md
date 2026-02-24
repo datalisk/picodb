@@ -1,103 +1,87 @@
-I'm creating a Kotlin/JVM desktop application and need a local embedded database.
-A minimal, durable, append-only embedded document store that remains simple, predictable, and maintainable long-term
-without evolving into a full database engine.
+# PicoDB
 
-What I need:
+A minimal, durable, append-only embedded document store for Kotlin/JVM.
 
-* Very basic ORM-style usage (work directly with Kotlin data classes via kotlinx.serialization)
-* Document-oriented storage (store full entities as-is, no foreign keys, no joins)
-* CRUD-focused API
-* No transactions, but strong durability (fsync after each write)
-* Storage
-    * Append-only log events (JSON per line / NDJSON)
-    * compaction process (rewrite live documents to new log file)
-    * compaction triggered 24h after log creation
-* Queries:
-    * Full scan
-    * No query DSL, No dynamic query planner
-* Indexes
-    * Indexes are defined as part of the entity class, and rebuilt at startup (application is long-running)
-    * Simple in-memory hashmap index (key → file offset)
-    * Advanced index with sorting where needed
-* Single-process access only
-* Lightweight, low memory footprint
-* Runtime performance is not important
+## Overview
 
-## Storage Format
+PicoDB is designed as a simple, predictable, and maintainable local database for desktop applications. It provides a
+CRUD-focused API for storing Kotlin data classes as JSON documents in an append-only log.
 
-Storage is a single append-only log file per entity type.
+### Key Features & Design Philosophy
 
-Format: **NDJSON (newline-delimited JSON)**
-The first line contains the schema metadata (version & entity class name).
-Each line is one complete log record.
-The log is the source of truth.
+PicoDB is built on a few core principles that define its behavior and suitability for various tasks:
 
-Each line represents a single operation:
+- **Simplicity Above All**: The codebase is kept extremely small and readable, prioritizing long-term maintainability
+  over complex features.
+- **Predictability**: No complex query optimizer or background magic. Performance is consistent and easy to reason
+  about.
+- **Durability**: Data safety is prioritized via immediate `fsync` after every write operation to the append-only log.
+- **In-Memory Indexing**: Fast primary and secondary lookups use memory-resident indices.
+- **Startup-Driven**: Indices are rebuilt from the log at startup. While this makes startup time proportional to the
+  number of records, it drastically simplifies index management and eliminates complex on-disk index maintenance.
+- **Document-Oriented**: Works directly with Kotlin `data class` entities via `kotlinx.serialization`.
+- **Compaction**: Support for cleaning up old records by rewriting the current state into a fresh log file.
 
+## Constraints & Limitations
+
+- **What PicoDB is NOT**:
+    - **No Transactions**: Operations are atomic at the record level, but there is no multi-record ACID transaction
+      support.
+    - **No Dynamic Query Engine**: Queries must be supported by pre-defined, fixed indices.
+    - **Not a Full DB Engine**: No SQL, no server-client architecture.
+- **Single-Process**: Only one process can access the database file at a time.
+- **Memory Bound**: Since indices are in-memory, the total number of unique entities should fit in RAM.
+- **Startup Performance**: Not a primary goal. Rebuilding indices on startup is an intentional trade-off for
+  architectural simplicity.
+- **Append-Only**: Deletes are tombstone records. The file only grows until manual compaction is triggered.
+
+## Core Components
+
+### 1. Storage (`picodb.storage`)
+
+The source of truth is a single **NDJSON (Newline-Delimited JSON)** file per entity type. Each line represents a `PUT`or
+`DELETE` operation.
+
+- **Durability**: Guaranteed via fsync after writes.
+- **Compaction**: Older records for the same ID are removed during a compaction process, keeping the log size
+  manageable.
+- See `AppendOnlyStorage.kt` for the low-level I/O implementation.
+
+### 2. Repository (`picodb.BaseRepository`)
+
+Provides a high-level CRUD API (`put`, `findById`, `delete`, `scan`).
+
+- **Initialization**: At startup, the repository reads the log to build the primary index and initializes any defined
+  secondary indices.
+- **Extensibility**: Users implement their own repositories by extending `BaseRepository`.
+
+### 3. Indexing (`picodb.index`)
+
+Indices are kept entirely in memory for maximum performance and simplicity.
+
+- **Primary Index**: A mandatory `String -> Offset` mapping for fast ID-based lookups.
+- **Secondary Indices**: Optional indices for querying by other fields:
+    - `HashIndex`: For exact matches (O(1)).
+    - `SortedIndex`: For range queries (O(log N)).
+    - `StringSortedIndex`: Specialized for efficient prefix searches (e.g., `startsWith("App")`).
+
+## Usage Example
+
+```kotlin
+@Serializable
+data class User(override val id: String, val email: String, val age: Int) : Entity
+
+class UserRepository(storage: AppendOnlyStorage) : BaseRepository<User>(
+    storage = storage,
+    serializer = User.serializer(),
+    secondaryIndices = listOf(
+        HashIndex { it.email },
+        SortedIndex { it.age }
+    )
+)
+
+// Usage
+val repo = UserRepository(storage)
+repo.put(User("1", "alice@example.com", 30))
+val user = repo.findById("1")
 ```
-{
-  "op": "PUT" | "DELETE",
-  "id": "string",
-  "data": { ... }   // only for PUT
-}
-```
-
-Fields:
-
-* `op` — operation type
-* `id` — primary identifier (string)
-* `data` — full serialized entity (for PUT only)
-
-Rules:
-
-* Entities are stored in full (no partial updates).
-* DELETE writes a tombstone record (no physical removal).
-* The last record for an `id` defines the current state.
-* UTF-8
-* One JSON object per line
-* Each record ends with `\n`
-* No pretty printing
-* Serialization uses `kotlinx.serialization`.
-
-## TODOs
-
-- indexes
-- real app entities e.g. SecurityQuoteRepository (for e.g. stocks,...) with (ISIN, ticker symbol, exchange, quote)
-  add tests for all of these
-
-## Index Strategy
-
-### VB Data set
-
-The application currently stores:
-
-SELECT count(full_path) FROM FILE_STATE;
-17763
-
-SELECT COUNT(DISTINCT directory) FROM FILE_STATE;
-1414
-
-SELECT COUNT(id) FROM METADATA;
-32246
-
-FileState must be queried by full_path and with a directory like "$dirPath/%" style query.
-METADATA is only queried by ID (a 32 character string).
-
-### Index types
-
-1. Primary index
-    - HashMap<String, Long>
-    - Maps primary key → file offset
-    - Stores full string keys (no hashing)
-
-2. Secondary equality index
-    - HashMap<String, MutableList<Long>>
-    - Stores full string keys
-
-3. Prefix / ordered index (for directory-like queries)
-    - TreeMap<String, MutableList<Long>>
-    - Enables prefix range scans via subMap()
-
-How to version the on-disk format for future evolution?
-
-

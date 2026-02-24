@@ -161,6 +161,13 @@ class AppendOnlyStorage(
      * Reads multiple records at the given offsets efficiently by keeping the channel open.
      */
     fun readRecordsAt(offsets: Iterable<Long>): Sequence<LogRecord> {
+        return readRecordsWithOffsetAt(offsets).map { it.second }
+    }
+
+    /**
+     * Reads multiple records at the given offsets with their offsets efficiently.
+     */
+    fun readRecordsWithOffsetAt(offsets: Iterable<Long>): Sequence<Pair<Long, LogRecord>> {
         if (!path.exists()) return emptySequence()
 
         val sortedOffsets = offsets.sorted()
@@ -173,7 +180,7 @@ class AppendOnlyStorage(
                     val lineReader = Channels.newReader(ch, CHARSET).buffered()
                     val line = lineReader.readLine() ?: throw IllegalStateException("No record at offset $offset")
                     try {
-                        yield(json.decodeFromString<LogRecord>(line))
+                        yield(offset to json.decodeFromString<LogRecord>(line))
                     } catch (e: Exception) {
                         logger.error("Failed to decode record at offset {}: {}", offset, e.message)
                         throw e

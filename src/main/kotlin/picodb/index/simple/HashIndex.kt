@@ -12,7 +12,7 @@ class HashIndex<ENTITY : Entity, KEY : Any>(
 
     private val index = mutableMapOf<KEY, MutableSet<String>>()
 
-    override fun onPut(entity: ENTITY) {
+    override fun onPut(entity: ENTITY, offset: Long) {
         val key = keyExtractor(entity)
         if (key != null) {
             index.getOrPut(key) { mutableSetOf() }.add(entity.id)
