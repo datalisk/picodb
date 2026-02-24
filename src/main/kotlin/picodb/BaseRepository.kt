@@ -21,61 +21,87 @@ abstract class BaseRepository<T : Entity>(
 ) : CrudRepository<T> {
     protected val json = Json { encodeDefaults = true }
     private val logger = LoggerFactory.getLogger(javaClass)
+    private val primaryIndex: MutableMap<String, Long>
 
     init {
-        logger.info("Initialized repository for ${log}")
+        logger.info("Initializing repository for {}", log)
+        val result = IndexBuilder.buildPrimaryIndex(log.readRecordsWithOffset())
+        primaryIndex = result.index
+        logger.info("Index rebuild finished in {}ms. Indexed live entities: {}", result.durationMs, primaryIndex.size)
     }
 
     override suspend fun put(entity: T) {
         logger.debug("PUT id={} entityClass={}", entity.id, entity.javaClass.simpleName)
         val elem: JsonElement = json.encodeToJsonElement(serializer, entity)
-        log.append(LogRecord(Operation.PUT, id = entity.id, data = elem))
+        val offset = log.append(LogRecord(Operation.PUT, id = entity.id, data = elem))
+        primaryIndex[entity.id] = offset
+    }
+
+    override suspend fun putAll(entities: List<T>) {
+        if (entities.isEmpty()) return
+        val startTime = System.currentTimeMillis()
+        val records = entities.map { entity ->
+            val elem: JsonElement = json.encodeToJsonElement(serializer, entity)
+            LogRecord(Operation.PUT, id = entity.id, data = elem)
+        }
+        val offsets = log.appendBatch(records)
+        for (i in entities.indices) {
+            primaryIndex[entities[i].id] = offsets[i]
+        }
+        val duration = System.currentTimeMillis() - startTime
+        logger.debug("PUT_ALL count={} finished in {}ms", entities.size, duration)
+    }
+
+    override suspend fun findById(id: String): T? {
+        val offset = primaryIndex[id] ?: return null
+        val record = log.readRecordAt(offset)
+        return record.data?.let { json.decodeFromJsonElement(serializer, it) }
     }
 
     override suspend fun delete(id: String) {
         logger.debug("DELETE id={}", id)
         log.append(LogRecord(Operation.DELETE, id = id, data = null))
+        primaryIndex.remove(id)
+    }
+
+    override suspend fun deleteAll(ids: List<String>) {
+        if (ids.isEmpty()) return
+        logger.debug("DELETE_ALL count={}", ids.size)
+        val records = ids.map { id ->
+            LogRecord(Operation.DELETE, id = id, data = null)
+        }
+        log.appendBatch(records)
+        for (id in ids) {
+            primaryIndex.remove(id)
+        }
     }
 
     override suspend fun scan(): Sequence<T> {
         logger.debug("SCAN start")
-        // First pass: track last index and last operation per id
-        val lastIndex = mutableMapOf<String, Int>()
-        val lastOp = mutableMapOf<String, Operation>()
-        var idx = 0
-        for (rec in log.readRecords()) {
-            lastIndex[rec.id] = idx
-            lastOp[rec.id] = rec.op
-            idx++
-        }
-
-        // Second pass: stream only final live entities
         var yieldCount = 0
         return sequence {
-            var idx2 = 0
             try {
-                for (rec in log.readRecords()) {
-                    if (rec.op == Operation.PUT && lastOp[rec.id] == Operation.PUT && lastIndex[rec.id] == idx2) {
-                        val elem = rec.data
-                        if (elem != null) {
-                            val entity = json.decodeFromJsonElement(serializer, elem)
-                            yield(entity)
-                            yieldCount++
-                        }
+                val records = log.readRecordsAt(primaryIndex.values)
+                for (record in records) {
+                    val elem = record.data
+                    if (elem != null) {
+                        val entity = json.decodeFromJsonElement(serializer, elem)
+                        yield(entity)
+                        yieldCount++
                     }
-                    idx2++
                 }
             } finally {
                 logger.debug("SCAN finish; yielded={}", yieldCount)
             }
-        }.also {
-            // Log when the sequence is fully consumed by attaching onClose-like behavior is not trivial.
-            // We log finish after creation for symmetry and leave detailed finish logging to consumers if needed.
-            logger.debug(
-                "SCAN prepared; liveIds={} (may log finish on consumer side)",
-                lastOp.count { it.value == Operation.PUT })
         }
     }
+
+    override fun close() {
+        logger.info("Closing repository for {}", log)
+        log.close()
+    }
+
+    protected fun getIndexSize(): Int = primaryIndex.size
 
     companion object {
         inline fun <reified T : Entity> of(log: AppendOnlyLog): BaseRepository<T> =

@@ -8,6 +8,7 @@ import kotlinx.serialization.json.*
 import org.slf4j.LoggerFactory
 import java.io.Closeable
 import java.nio.ByteBuffer
+import java.nio.channels.Channels
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -75,6 +76,7 @@ class AppendOnlyLog(
         }
     }
 
+    // TODO rename to createStoreFile
     private fun writeHeader(targetPath: Path, vararg options: StandardOpenOption) {
         val header = buildJsonObject {
             put("logVersion", LOG_FORMAT_VERSION)
@@ -85,6 +87,7 @@ class AppendOnlyLog(
         val headerLine = json.encodeToString(header) + NEWLINE
         Files.writeString(targetPath, headerLine, CHARSET, *options)
 
+        // TODO obsolete?
         // If writing to a new channel-based target, we should ensure it's synced if it's the main path
         // But writeHeader is used for new files via Files.writeString which doesn't give us a channel easily
         // and it's called during init or compaction. In compaction we handle sync separately.
@@ -102,23 +105,22 @@ class AppendOnlyLog(
         ).also { channel = it }
     }
 
-    /**
-     * Appends a single record to the log and forces a disk sync.
-     */
-    suspend fun append(record: LogRecord) = appendBatch(listOf(record))
+    suspend fun append(record: LogRecord): Long = appendBatch(listOf(record)).first()
 
     /**
      * Appends a batch of records to the log and forces a single disk sync at the end.
      * Ordering is preserved.
      */
-    suspend fun appendBatch(records: List<LogRecord>) = mutex.withLock {
-        if (records.isEmpty()) return@withLock
+    suspend fun appendBatch(records: List<LogRecord>): List<Long> = mutex.withLock {
+        if (records.isEmpty()) return@withLock emptyList()
 
         withContext(Dispatchers.IO) {
             val ch = getChannel()
             logger.debug("Appending batch of {} records to {}", records.size, entityClassName)
+            val offsets = mutableListOf<Long>()
 
             for (record in records) {
+                val currentOffset = ch.position()
                 val line = json.encodeToString(record) + NEWLINE
                 val bytes = line.toByteArray(CHARSET)
                 val buffer = ByteBuffer.wrap(bytes)
@@ -126,9 +128,12 @@ class AppendOnlyLog(
                 while (buffer.hasRemaining()) {
                     ch.write(buffer)
                 }
+                offsets.add(currentOffset)
+                logger.debug("Wrote record id={} at offset {}", record.id, currentOffset)
             }
             // Explicit fsync after writing all records in the batch
             ch.force(true)
+            offsets
         }
     }
 
@@ -138,36 +143,74 @@ class AppendOnlyLog(
     }
 
     /**
-     * Reads all records from the log sequentially.
-     * Stops and logs a warning if a corrupted or incomplete line is encountered.
+     * Reads a single record at the given offset.
+     * Note: This opens a new file channel. For bulk reads, use [readRecordsAt].
      */
-    fun readRecords(): Sequence<LogRecord> {
+    fun readRecordAt(offset: Long): LogRecord = readRecordsAt(listOf(offset)).first()
+
+    /**
+     * Reads multiple records at the given offsets efficiently by keeping the channel open.
+     */
+    fun readRecordsAt(offsets: Iterable<Long>): Sequence<LogRecord> {
         if (!path.exists()) return emptySequence()
 
         return sequence {
-            var offset = 0L
-            Files.newBufferedReader(path, CHARSET).use { reader ->
+            FileChannel.open(path, StandardOpenOption.READ).use { ch ->
+                // TODO reader unused, resolve comments below
+                // TODO shouldn't we sort offsets for better efficiency?
+                val reader = Channels.newReader(ch, CHARSET).buffered()
+                for (offset in offsets) {
+                    ch.position(offset)
+                    // We need to clear the buffer of the reader because we changed the position of the underlying channel
+                    // Actually, Channels.newReader(ch, CHARSET).buffered() creates a BufferedReader.
+                    // If we reuse the same BufferedReader, its buffer will contain data from the previous position.
+                    // So we either need a new reader or a way to clear it.
+                    // Creating a new reader (not a new channel) is relatively cheap.
+                    val lineReader = Channels.newReader(ch, CHARSET).buffered()
+                    val line = lineReader.readLine() ?: throw IllegalStateException("No record at offset $offset")
+                    try {
+                        yield(json.decodeFromString<LogRecord>(line))
+                    } catch (e: Exception) {
+                        logger.error("Failed to decode record at offset {}: {}", offset, e.message)
+                        throw e
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Reads all records from the log sequentially, returning their offsets.
+     * Stops and logs a warning if a corrupted or incomplete line is encountered.
+     */
+    fun readRecordsWithOffset(): Sequence<Pair<Long, LogRecord>> {
+        if (!path.exists()) return emptySequence()
+
+        return sequence {
+            FileChannel.open(path, StandardOpenOption.READ).use { ch ->
+                val reader = Channels.newReader(ch, CHARSET).buffered()
                 // Skip header line
-                val header = reader.readLine() ?: return@use
-                offset += header.toByteArray(CHARSET).size + 1 // +1 for newline
+                val firstLine = reader.readLine() ?: return@use
+                var currentOffset = firstLine.toByteArray(CHARSET).size + 1L // +1 for newline
 
                 while (true) {
                     val line = reader.readLine() ?: break
                     val lineBytes = line.toByteArray(CHARSET)
                     if (line.isNotBlank()) {
                         try {
-                            yield(json.decodeFromString<LogRecord>(line))
+                            val record = json.decodeFromString<LogRecord>(line)
+                            yield(currentOffset to record)
                         } catch (e: Exception) {
                             logger.warn(
                                 "Corrupted or incomplete log entry detected at offset {} for {}: {}",
-                                offset,
+                                currentOffset,
                                 path.fileName,
                                 e.message
                             )
                             break
                         }
                     }
-                    offset += lineBytes.size + 1 // +1 for newline
+                    currentOffset += lineBytes.size + 1 // +1 for newline
                 }
             }
         }
@@ -185,7 +228,7 @@ class AppendOnlyLog(
     suspend fun compact(keepBackups: Int = 3) = mutex.withLock {
         logger.info("Starting compaction for {}", entityClassName)
         val state = mutableMapOf<String, LogRecord>()
-        readRecords().forEach { record ->
+        readRecordsWithOffset().forEach { (_, record) ->
             state[record.id] = record
         }
 
