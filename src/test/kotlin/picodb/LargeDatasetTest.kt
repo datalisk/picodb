@@ -7,7 +7,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
-import picodb.log.AppendOnlyLog
+import picodb.storage.AppendOnlyStorage
 import java.nio.file.Path
 import java.nio.file.Paths
 import kotlin.io.path.createTempDirectory
@@ -17,11 +17,11 @@ import kotlin.time.measureTime
 @Serializable
 private data class BigEntity(override val id: String, val value: Int) : Entity
 
-private class BigRepository private constructor(log: AppendOnlyLog) :
+private class BigRepository private constructor(log: AppendOnlyStorage) :
     BaseRepository<BigEntity>(log, BigEntity.serializer()) {
     companion object {
         fun create(dirPath: Path = Paths.get(".")): BigRepository {
-            return BigRepository(AppendOnlyLog(dirPath, "BigEntity"))
+            return BigRepository(AppendOnlyStorage(dirPath, "BigEntity"))
         }
     }
 

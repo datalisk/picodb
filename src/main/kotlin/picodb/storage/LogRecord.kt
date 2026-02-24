@@ -1,4 +1,4 @@
-package picodb.log
+package picodb.storage
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement

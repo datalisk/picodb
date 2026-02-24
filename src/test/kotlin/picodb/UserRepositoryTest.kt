@@ -5,7 +5,7 @@ import kotlinx.serialization.Serializable
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
-import picodb.log.AppendOnlyLog
+import picodb.storage.AppendOnlyStorage
 import java.nio.file.Path
 import java.nio.file.Paths
 import kotlin.io.path.createTempDirectory
@@ -13,12 +13,13 @@ import kotlin.io.path.createTempDirectory
 @Serializable
 private data class User(override val id: String, val name: String) : Entity
 
-private class UserRepository private constructor(log: AppendOnlyLog) : BaseRepository<User>(log, User.serializer()) {
+private class UserRepository private constructor(log: AppendOnlyStorage) :
+    BaseRepository<User>(log, User.serializer()) {
     suspend fun get(id: String) = scan().firstOrNull { it.id == id }
 
     companion object {
         fun create(dirPath: Path = Paths.get(".")): UserRepository {
-            return UserRepository(AppendOnlyLog(dirPath, "User"))
+            return UserRepository(AppendOnlyStorage(dirPath, "User"))
         }
     }
 }

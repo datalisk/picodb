@@ -5,18 +5,18 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.serializer
 import org.slf4j.LoggerFactory
-import picodb.log.AppendOnlyLog
-import picodb.log.LogRecord
-import picodb.log.Operation
+import picodb.storage.AppendOnlyStorage
+import picodb.storage.LogRecord
+import picodb.storage.Operation
 
 /**
  * Base implementation of [CrudRepository] using JSON serialization.
  *
- * Specific storage and indexing strategies are deferred to the [AppendOnlyLog]
+ * Specific storage and indexing strategies are deferred to the [AppendOnlyStorage]
  * and the implementation of [scan].
  */
 abstract class BaseRepository<T : Entity>(
-    protected val log: AppendOnlyLog,
+    protected val storage: AppendOnlyStorage,
     protected val serializer: KSerializer<T>
 ) : CrudRepository<T> {
     protected val json = Json { encodeDefaults = true }
@@ -24,8 +24,8 @@ abstract class BaseRepository<T : Entity>(
     private val primaryIndex: MutableMap<String, Long>
 
     init {
-        logger.info("Initializing repository for {}", log)
-        val result = IndexBuilder.buildPrimaryIndex(log.readRecordsWithOffset())
+        logger.info("Initializing repository for {}", storage)
+        val result = IndexBuilder.buildPrimaryIndex(storage.readRecordsWithOffset())
         primaryIndex = result.index
         logger.info("Index rebuild finished in {}ms. Indexed live entities: {}", result.durationMs, primaryIndex.size)
     }
@@ -33,7 +33,7 @@ abstract class BaseRepository<T : Entity>(
     override suspend fun put(entity: T) {
         logger.debug("PUT id={} entityClass={}", entity.id, entity.javaClass.simpleName)
         val elem: JsonElement = json.encodeToJsonElement(serializer, entity)
-        val offset = log.append(LogRecord(Operation.PUT, id = entity.id, data = elem))
+        val offset = storage.append(LogRecord(Operation.PUT, id = entity.id, data = elem))
         primaryIndex[entity.id] = offset
     }
 
@@ -44,7 +44,7 @@ abstract class BaseRepository<T : Entity>(
             val elem: JsonElement = json.encodeToJsonElement(serializer, entity)
             LogRecord(Operation.PUT, id = entity.id, data = elem)
         }
-        val offsets = log.appendBatch(records)
+        val offsets = storage.appendBatch(records)
         for (i in entities.indices) {
             primaryIndex[entities[i].id] = offsets[i]
         }
@@ -54,13 +54,13 @@ abstract class BaseRepository<T : Entity>(
 
     override suspend fun findById(id: String): T? {
         val offset = primaryIndex[id] ?: return null
-        val record = log.readRecordAt(offset)
+        val record = storage.readRecordAt(offset)
         return record.data?.let { json.decodeFromJsonElement(serializer, it) }
     }
 
     override suspend fun delete(id: String) {
         logger.debug("DELETE id={}", id)
-        log.append(LogRecord(Operation.DELETE, id = id, data = null))
+        storage.append(LogRecord(Operation.DELETE, id = id, data = null))
         primaryIndex.remove(id)
     }
 
@@ -70,7 +70,7 @@ abstract class BaseRepository<T : Entity>(
         val records = ids.map { id ->
             LogRecord(Operation.DELETE, id = id, data = null)
         }
-        log.appendBatch(records)
+        storage.appendBatch(records)
         for (id in ids) {
             primaryIndex.remove(id)
         }
@@ -81,7 +81,7 @@ abstract class BaseRepository<T : Entity>(
         var yieldCount = 0
         return sequence {
             try {
-                val records = log.readRecordsAt(primaryIndex.values)
+                val records = storage.readRecordsAt(primaryIndex.values)
                 for (record in records) {
                     val elem = record.data
                     if (elem != null) {
@@ -97,14 +97,14 @@ abstract class BaseRepository<T : Entity>(
     }
 
     override fun close() {
-        logger.info("Closing repository for {}", log)
-        log.close()
+        logger.info("Closing repository for {}", storage)
+        storage.close()
     }
 
     protected fun getIndexSize(): Int = primaryIndex.size
 
     companion object {
-        inline fun <reified T : Entity> of(log: AppendOnlyLog): BaseRepository<T> =
+        inline fun <reified T : Entity> of(log: AppendOnlyStorage): BaseRepository<T> =
             object : BaseRepository<T>(log, serializer()) {}
     }
 }

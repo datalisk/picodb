@@ -1,8 +1,8 @@
 package picodb
 
 import kotlinx.serialization.json.JsonElement
-import picodb.log.LogRecord
-import picodb.log.Operation
+import picodb.storage.LogRecord
+import picodb.storage.Operation
 
 data class BuildResult<T>(val index: T, val durationMs: Long)
 

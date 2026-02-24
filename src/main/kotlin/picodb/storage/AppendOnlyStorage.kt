@@ -1,4 +1,4 @@
-package picodb.log
+package picodb.storage
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -22,13 +22,13 @@ import kotlin.io.path.*
  * Persistent NDJSON storage for entities.
  *
  * ### Crash Safety
- * - **Append-only**: All operations (PUT, DELETE) are appended to the end of the log.
+ * - **Append-only**: All operations (PUT, DELETE) are appended to the end of the storage.
  * - **Durability**: Every record or batch is followed by an explicit `fsync` (`channel.force(true)`).
- * - **Last-write-wins**: The final state of an entity is determined by its last occurrence in the log.
+ * - **Last-write-wins**: The final state of an entity is determined by its last occurrence in the storage.
  * - **Compaction**: Uses a write-ahead temp file and atomic moves to ensure consistency.
  * - **Corruption**: If a malformed line is encountered, the reader logs a warning and stops.
  */
-class AppendOnlyLog(
+class AppendOnlyStorage(
     private val dirPath: Path,
     private val entityClassName: String,
 ) : Closeable {
@@ -42,14 +42,14 @@ class AppendOnlyLog(
     private val mutex = Mutex()
     private val json = Json { encodeDefaults = true }
     private var channel: FileChannel? = null
-    private val logger = LoggerFactory.getLogger(AppendOnlyLog::class.java)
+    private val logger = LoggerFactory.getLogger(AppendOnlyStorage::class.java)
 
     init {
         if (!dirPath.exists()) {
             dirPath.createDirectories()
         }
         if (!path.exists()) {
-            logger.info("Initializing new log file for {}: {}", entityClassName, path)
+            logger.info("Initializing new storage file for {}: {}", entityClassName, path)
             writeHeader(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
         } else {
             // Check version
@@ -70,7 +70,7 @@ class AppendOnlyLog(
                     }
                 } catch (e: Exception) {
                     logger.warn("Failed to parse header for {}: {}", path, e.message)
-                    throw IllegalStateException("Malformed log header in $path", e)
+                    throw IllegalStateException("Malformed storage header in $path", e)
                 }
             }
         }
@@ -108,7 +108,7 @@ class AppendOnlyLog(
     suspend fun append(record: LogRecord): Long = appendBatch(listOf(record)).first()
 
     /**
-     * Appends a batch of records to the log and forces a single disk sync at the end.
+     * Appends a batch of records to the storage and forces a single disk sync at the end.
      * Ordering is preserved.
      */
     suspend fun appendBatch(records: List<LogRecord>): List<Long> = mutex.withLock {
@@ -180,7 +180,7 @@ class AppendOnlyLog(
     }
 
     /**
-     * Reads all records from the log sequentially, returning their offsets.
+     * Reads all records from the storage sequentially, returning their offsets.
      * Stops and logs a warning if a corrupted or incomplete line is encountered.
      */
     fun readRecordsWithOffset(): Sequence<Pair<Long, LogRecord>> {
@@ -202,7 +202,7 @@ class AppendOnlyLog(
                             yield(currentOffset to record)
                         } catch (e: Exception) {
                             logger.warn(
-                                "Corrupted or incomplete log entry detected at offset {} for {}: {}",
+                                "Corrupted or incomplete storage entry detected at offset {} for {}: {}",
                                 currentOffset,
                                 path.fileName,
                                 e.message
@@ -217,12 +217,12 @@ class AppendOnlyLog(
     }
 
     /**
-     * Performs a manual compaction of the log.
+     * Performs a manual compaction of the storage.
      * 1. Collects the latest state of all entities.
      * 2. Writes the latest state to a temporary file.
      * 3. Syncs and closes the temporary file.
-     * 4. Atomically moves the current log to a backup file.
-     * 5. Atomically moves the temporary file to the main log path.
+     * 4. Atomically moves the current storage to a backup file.
+     * 5. Atomically moves the temporary file to the main storage path.
      * 6. Cleans up old backup files.
      */
     suspend fun compact(keepBackups: Int = 3) = mutex.withLock {

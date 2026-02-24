@@ -6,9 +6,9 @@ import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
-import picodb.log.AppendOnlyLog
-import picodb.log.LogRecord
-import picodb.log.Operation
+import picodb.storage.AppendOnlyStorage
+import picodb.storage.LogRecord
+import picodb.storage.Operation
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
@@ -21,7 +21,7 @@ class AppendOnlyLogTest {
     @Test
     fun `append and read records`() = runTest {
         val dir = createTempDirectory("picodb-test-")
-        val log = AppendOnlyLog(dir, entityClassName = "User")
+        val log = AppendOnlyStorage(dir, entityClassName = "User")
         val logPath = dir / "user.ndjson"
 
         val rec1 = LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("name", "Alice") })
@@ -50,7 +50,7 @@ class AppendOnlyLogTest {
     @Test
     fun `test error recovery of appendonlylog`() = runTest {
         val dir = createTempDirectory("picodb-error-recovery-")
-        val log = AppendOnlyLog(dir, entityClassName = "User")
+        val log = AppendOnlyStorage(dir, entityClassName = "User")
         val logPath = dir / "user.ndjson"
 
         val rec1 = LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("name", "Alice") })
@@ -77,14 +77,14 @@ class AppendOnlyLogTest {
         val header = "{" + "\"version\": 1, \"entity\": \"User\"}" + "\n"
         Files.writeString(logPath, header, StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)
         assertThrows(IllegalStateException::class.java) {
-            AppendOnlyLog(dir, entityClassName = "User")
+            AppendOnlyStorage(dir, entityClassName = "User")
         }
     }
 
     @Test
     fun `append after close reopens channel`() = runTest {
         val dir = createTempDirectory("picodb-reopen-")
-        val log = AppendOnlyLog(dir, entityClassName = "User")
+        val log = AppendOnlyStorage(dir, entityClassName = "User")
         repeat(10) {
             log.append(LogRecord(Operation.PUT, id = it.toString(), data = buildJsonObject { put("n", it) }))
         }
@@ -104,7 +104,7 @@ class AppendOnlyLogTest {
     @Test
     fun `compaction rewrites live documents and keeps backups`() = runTest {
         val dir = createTempDirectory("picodb-compact-")
-        val log = AppendOnlyLog(dir, entityClassName = "User")
+        val log = AppendOnlyStorage(dir, entityClassName = "User")
 
         // initial writes
         log.append(LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("name", "Alice") }))
@@ -130,7 +130,7 @@ class AppendOnlyLogTest {
     @Test
     fun `backup retention keeps only N most recent`() = runTest {
         val dir = createTempDirectory("picodb-backups-")
-        val log = AppendOnlyLog(dir, entityClassName = "User")
+        val log = AppendOnlyStorage(dir, entityClassName = "User")
 
         // Write some data
         repeat(3) {
@@ -149,7 +149,7 @@ class AppendOnlyLogTest {
     @Test
     fun `batch append preserves order and is durable`() = runTest {
         val dir = createTempDirectory("picodb-batch-")
-        val log = AppendOnlyLog(dir, entityClassName = "User")
+        val log = AppendOnlyStorage(dir, entityClassName = "User")
 
         val records = (1..100).map {
             LogRecord(Operation.PUT, id = it.toString(), data = buildJsonObject { put("val", it) })
@@ -166,7 +166,7 @@ class AppendOnlyLogTest {
 
         // Close and reopen to verify durability
         log.close()
-        val log2 = AppendOnlyLog(dir, entityClassName = "User")
+        val log2 = AppendOnlyStorage(dir, entityClassName = "User")
         val read2 = log2.readRecordsWithOffset().toList()
         assertEquals(100, read2.size)
         assertEquals(read, read2)
@@ -175,14 +175,14 @@ class AppendOnlyLogTest {
     @Test
     fun `durability across close and reopen`() = runTest {
         val dir = createTempDirectory("picodb-durability-")
-        val log = AppendOnlyLog(dir, entityClassName = "User")
+        val log = AppendOnlyStorage(dir, entityClassName = "User")
 
         val rec = LogRecord(Operation.PUT, id = "dur1", data = buildJsonObject { put("status", "ok") })
         log.append(rec)
 
-        // Close log and reopen
+        // Close storage and reopen
         log.close()
-        val log2 = AppendOnlyLog(dir, entityClassName = "User")
+        val log2 = AppendOnlyStorage(dir, entityClassName = "User")
         val records = log2.readRecordsWithOffset().toList()
 
         assertEquals(1, records.size)
@@ -192,7 +192,7 @@ class AppendOnlyLogTest {
     @Test
     fun `corruption handling logs warning and stops reading`() = runTest {
         val dir = createTempDirectory("picodb-corruption-")
-        val log = AppendOnlyLog(dir, entityClassName = "User")
+        val log = AppendOnlyStorage(dir, entityClassName = "User")
 
         log.append(LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("v", 1) }))
         log.append(LogRecord(Operation.PUT, id = "2", data = buildJsonObject { put("v", 2) }))
