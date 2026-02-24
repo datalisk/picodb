@@ -50,7 +50,7 @@ class AppendOnlyStorage(
         }
         if (!path.exists()) {
             logger.info("Initializing new storage file for {}: {}", entityClassName, path)
-            writeHeader(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+            createStoreFile(path)
         } else {
             // Check version
             val firstLine = Files.newBufferedReader(path, CHARSET).use { it.readLine() }
@@ -76,8 +76,7 @@ class AppendOnlyStorage(
         }
     }
 
-    // TODO rename to createStoreFile
-    private fun writeHeader(targetPath: Path, vararg options: StandardOpenOption) {
+    private fun createStoreFile(targetPath: Path) {
         val header = buildJsonObject {
             put("logVersion", LOG_FORMAT_VERSION)
             put("entity", entityClassName)
@@ -85,12 +84,22 @@ class AppendOnlyStorage(
             put("createdAt", Instant.now().toString())
         }
         val headerLine = json.encodeToString(header) + NEWLINE
-        Files.writeString(targetPath, headerLine, CHARSET, *options)
+        val bytes = headerLine.toByteArray(CHARSET)
 
-        // TODO obsolete?
-        // If writing to a new channel-based target, we should ensure it's synced if it's the main path
-        // But writeHeader is used for new files via Files.writeString which doesn't give us a channel easily
-        // and it's called during init or compaction. In compaction we handle sync separately.
+        // using FileChannel instead of Files.writeString to immediately fsync it
+
+        FileChannel.open(
+            targetPath,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.TRUNCATE_EXISTING
+        ).use { ch ->
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) {
+                ch.write(buffer)
+            }
+            ch.force(true)
+        }
     }
 
     private fun getChannel(): FileChannel {
@@ -154,18 +163,13 @@ class AppendOnlyStorage(
     fun readRecordsAt(offsets: Iterable<Long>): Sequence<LogRecord> {
         if (!path.exists()) return emptySequence()
 
+        val sortedOffsets = offsets.sorted()
+
         return sequence {
             FileChannel.open(path, StandardOpenOption.READ).use { ch ->
-                // TODO reader unused, resolve comments below
-                // TODO shouldn't we sort offsets for better efficiency?
-                val reader = Channels.newReader(ch, CHARSET).buffered()
-                for (offset in offsets) {
+                for (offset in sortedOffsets) {
                     ch.position(offset)
-                    // We need to clear the buffer of the reader because we changed the position of the underlying channel
-                    // Actually, Channels.newReader(ch, CHARSET).buffered() creates a BufferedReader.
-                    // If we reuse the same BufferedReader, its buffer will contain data from the previous position.
-                    // So we either need a new reader or a way to clear it.
-                    // Creating a new reader (not a new channel) is relatively cheap.
+                    // Creating a new reader (not a new channel) to avoid stale buffer data.
                     val lineReader = Channels.newReader(ch, CHARSET).buffered()
                     val line = lineReader.readLine() ?: throw IllegalStateException("No record at offset $offset")
                     try {
@@ -235,12 +239,7 @@ class AppendOnlyStorage(
         val tempPath = dirPath / "${path.name}.tmp"
         try {
             // 1. Write temp file with header
-            writeHeader(
-                tempPath,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE,
-                StandardOpenOption.TRUNCATE_EXISTING
-            )
+            createStoreFile(tempPath)
 
             // 2. Write records to temp file using a channel for explicit sync
             FileChannel.open(tempPath, StandardOpenOption.APPEND, StandardOpenOption.WRITE).use { tempChannel ->
