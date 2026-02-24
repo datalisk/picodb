@@ -18,7 +18,7 @@ import kotlin.time.measureTime
 private data class BigEntity(override val id: String, val value: Int) : Entity
 
 private class BigRepository private constructor(log: AppendOnlyStorage) :
-    BaseRepository<BigEntity>(log, BigEntity.serializer()) {
+    BaseRepository<BigEntity>(log,emptyList(), BigEntity.serializer()) {
     companion object {
         fun create(dirPath: Path = Paths.get(".")): BigRepository {
             return BigRepository(AppendOnlyStorage(dirPath, "BigEntity"))
