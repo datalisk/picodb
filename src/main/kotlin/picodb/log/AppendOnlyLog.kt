@@ -5,6 +5,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
+import org.slf4j.LoggerFactory
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -16,6 +17,15 @@ import java.nio.file.StandardOpenOption
 import java.time.Instant
 import kotlin.io.path.*
 
+/**
+ * Persistent storage for entities using an append-only log format (NDJSON).
+ *
+ * Design constraints:
+ * - Append-only: all writes are appended to the log; no in-place mutations.
+ * - Log is the source of truth: the sequence of operations defines the current state.
+ * - Performance: optimized for durability and simplicity; runtime performance is secondary.
+ * - Inspectability: storage format is human-readable NDJSON.
+ */
 class AppendOnlyLog(
     private val dirPath: Path,
     private val entityClassName: String,
@@ -30,6 +40,7 @@ class AppendOnlyLog(
     private val mutex = Mutex()
     private val json = Json { encodeDefaults = true }
     private var channel: FileChannel? = null
+    private val logger = LoggerFactory.getLogger(AppendOnlyLog::class.java)
 
     init {
         if (!dirPath.exists()) {
@@ -92,7 +103,11 @@ class AppendOnlyLog(
                     try {
                         yield(json.decodeFromString<LogRecord>(line))
                     } catch (e: Exception) {
-                        // Stop at the first malformed line (assume incomplete tail)
+                        logger.warn(
+                            "Corrupted or incomplete log entry detected; stopping scan for {}: {}",
+                            path.fileName,
+                            e.message
+                        )
                         break
                     }
                 }

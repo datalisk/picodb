@@ -7,12 +7,11 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 import picodb.log.AppendOnlyLog
 import java.nio.file.Path
+import java.nio.file.Paths
 import kotlin.io.path.createTempDirectory
 
-import java.nio.file.Paths
-
 @Serializable
-private data class User(val id: String, val name: String)
+private data class User(override val id: String, val name: String) : Entity
 
 private class UserRepository private constructor(log: AppendOnlyLog) : BaseRepository<User>(log, User.serializer()) {
     suspend fun get(id: String) = scan().firstOrNull { it.id == id }
@@ -31,15 +30,15 @@ class UserRepositoryTest {
         val repo = UserRepository.create(dir)
 
         // Create
-        repo.put("1", User("1", "Alice"))
-        repo.put("2", User("2", "Bob"))
+        repo.put(User("1", "Alice"))
+        repo.put(User("2", "Bob"))
 
         // Read
         assertEquals("Alice", repo.get("1")?.name)
         assertEquals("Bob", repo.get("2")?.name)
 
         // Update (full entity stored)
-        repo.put("1", User("1", "Alicia"))
+        repo.put(User("1", "Alicia"))
         assertEquals("Alicia", repo.get("1")?.name)
 
         // Delete
@@ -54,19 +53,19 @@ class UserRepositoryTest {
     @Test
     fun `test durability`() = runTest {
         val dir = createTempDirectory("picodb-durability-")
-        
+
         // Write to repo and close
         val repo1 = UserRepository.create(dir)
-        repo1.put("1", User("1", "Alice"))
-        repo1.put("2", User("2", "Bob"))
-        
+        repo1.put(User("1", "Alice"))
+        repo1.put(User("2", "Bob"))
+
         // Simulate reopen (new instance on the same directory)
         val repo2 = UserRepository.create(dir)
         assertEquals("Alice", repo2.get("1")?.name)
         assertEquals("Bob", repo2.get("2")?.name)
-        
-        repo2.put("1", User("1", "Alicia"))
-        
+
+        repo2.put(User("1", "Alicia"))
+
         // Simulate reopen again
         val repo3 = UserRepository.create(dir)
         assertEquals("Alicia", repo3.get("1")?.name)
