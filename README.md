@@ -85,3 +85,8 @@ val repo = UserRepository(storage)
 repo.put(User("1", "alice@example.com", 30))
 val user = repo.findById("1")
 ```
+
+## TODOs
+
+- concurrency: race condition in putAll between append and index updates?
+
