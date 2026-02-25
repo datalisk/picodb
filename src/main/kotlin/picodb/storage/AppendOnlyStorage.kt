@@ -21,10 +21,8 @@ import kotlin.io.path.*
 /**
  * Persistent NDJSON storage for entities.
  *
- * ### Crash Safety
- * - **Append-only**: All operations (PUT, DELETE) are appended to the end of the storage.
+ * - **Append-only**: All operations (PUT, DELETE) are appended to the end of the storage. The final state of an entity is determined by its last occurrence in the storage.
  * - **Durability**: Every record or batch is followed by an explicit `fsync` (`channel.force(true)`).
- * - **Last-write-wins**: The final state of an entity is determined by its last occurrence in the storage.
  * - **Compaction**: Uses a write-ahead temp file and atomic moves to ensure consistency.
  * - **Corruption**: If a malformed line is encountered, the reader logs a warning and stops.
  */
@@ -152,76 +150,53 @@ class AppendOnlyStorage(
     }
 
     /**
-     * Reads a single record at the given offset.
-     * Note: This opens a new file channel. For bulk reads, use [readRecordsAt].
-     */
-    fun readRecordAt(offset: Long): LogRecord = readRecordsAt(listOf(offset)).first()
-
-    /**
-     * Reads multiple records at the given offsets efficiently by keeping the channel open.
-     */
-    fun readRecordsAt(offsets: Iterable<Long>): Sequence<LogRecord> {
-        return readRecordsWithOffsetAt(offsets).map { it.second }
-    }
-
-    /**
-     * Reads multiple records at the given offsets with their offsets efficiently.
-     */
-    fun readRecordsWithOffsetAt(offsets: Iterable<Long>): Sequence<Pair<Long, LogRecord>> {
-        if (!path.exists()) return emptySequence()
-
-        val sortedOffsets = offsets.sorted()
-
-        return sequence {
-            FileChannel.open(path, StandardOpenOption.READ).use { ch ->
-                for (offset in sortedOffsets) {
-                    ch.position(offset)
-                    // Creating a new reader (not a new channel) to avoid stale buffer data.
-                    val lineReader = Channels.newReader(ch, CHARSET).buffered()
-                    val line = lineReader.readLine() ?: throw IllegalStateException("No record at offset $offset")
-                    try {
-                        yield(offset to json.decodeFromString<LogRecord>(line))
-                    } catch (e: Exception) {
-                        logger.error("Failed to decode record at offset {}: {}", offset, e.message)
-                        throw e
-                    }
-                }
-            }
-        }
-    }
-
-    /**
      * Reads all records from the storage sequentially, returning their offsets.
      * Stops and logs a warning if a corrupted or incomplete line is encountered.
      */
-    fun readRecordsWithOffset(): Sequence<Pair<Long, LogRecord>> {
+    fun readAllRecords(): Sequence<Pair<Long, LogRecord>> = readRecords(null)
+
+    /**
+     * Reads multiple records at the given offsets.
+     */
+    fun readRecordsAt(offsets: Iterable<Long>): Sequence<Pair<Long, LogRecord>> = readRecords(offsets)
+
+    private fun readRecords(offsets: Iterable<Long>?): Sequence<Pair<Long, LogRecord>> {
         if (!path.exists()) return emptySequence()
 
         return sequence {
             FileChannel.open(path, StandardOpenOption.READ).use { ch ->
-                val reader = Channels.newReader(ch, CHARSET).buffered()
-                // Skip header line
-                val firstLine = reader.readLine() ?: return@use
-                var currentOffset = firstLine.toByteArray(CHARSET).size + 1L // +1 for newline
+                // compute first offset
+                val offsetIterator = offsets?.sorted()?.iterator()
+                var offset: Long? = if (offsetIterator != null) {
+                    if (offsetIterator.hasNext()) offsetIterator.next() else null
+                } else {
+                    // Sequential: start after header
+                    val headerLine = Channels.newReader(ch, CHARSET).buffered().readLine() ?: return@use
+                    headerLine.toByteArray(CHARSET).size + 1L
+                }
 
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    val lineBytes = line.toByteArray(CHARSET)
-                    if (line.isNotBlank()) {
-                        try {
-                            val record = json.decodeFromString<LogRecord>(line)
-                            yield(currentOffset to record)
+                while (offset != null) {
+                    ch.position(offset)
+                    val line = Channels.newReader(ch, CHARSET).buffered().readLine()
+
+                    if (line == null) {
+                        if (offsets != null) throw IllegalStateException("No record at offset $offset")
+                        break
+                    } else {
+                        val record = try {
+                            json.decodeFromString<LogRecord>(line)
                         } catch (e: Exception) {
-                            logger.warn(
-                                "Corrupted or incomplete storage entry detected at offset {} for {}: {}",
-                                currentOffset,
-                                path.fileName,
-                                e.message
-                            )
-                            break
+                            logger.error("Failed to decode record at offset {}: {}", offset, e.message)
+                            if (offsets != null) throw e else break
                         }
+                        yield(offset to record)
                     }
-                    currentOffset += lineBytes.size + 1 // +1 for newline
+
+                    offset = if (offsetIterator != null) {
+                        if (offsetIterator.hasNext()) offsetIterator.next() else null
+                    } else {
+                        offset + line.toByteArray(CHARSET).size + 1L
+                    }
                 }
             }
         }
@@ -239,7 +214,7 @@ class AppendOnlyStorage(
     suspend fun compact(keepBackups: Int = 3) = mutex.withLock {
         logger.info("Starting compaction for {}", entityClassName)
         val state = mutableMapOf<String, LogRecord>()
-        readRecordsWithOffset().forEach { (_, record) ->
+        readAllRecords().forEach { (_, record) ->
             state[record.id] = record
         }
 

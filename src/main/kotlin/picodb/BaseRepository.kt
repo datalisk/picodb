@@ -26,10 +26,10 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
     init {
         logger.info("Initializing repository for {}", storage)
 
-        primaryIndex = IndexBuilder.createPrimaryIndex(storage.readRecordsWithOffset())
+        primaryIndex = IndexBuilder.createPrimaryIndex(storage.readAllRecords())
 
         IndexBuilder.initSecondaryIndices(
-            recordsWithOffset = storage.readRecordsWithOffsetAt(primaryIndex.values),
+            recordsWithOffset = storage.readRecordsAt(primaryIndex.values),
             secondaryIndices = secondaryIndices,
             decoder = ::decode
         )
@@ -67,7 +67,7 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
 
     override suspend fun findById(id: String): ENTITY_TYPE? {
         val offset = primaryIndex[id] ?: return null
-        val record = storage.readRecordAt(offset)
+        val (_, record) = storage.readRecordsAt(listOf(offset)).first()
         return record.data?.let { decode(it) }
     }
 
@@ -81,7 +81,7 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
 
         val offsetsToFetch = ids.mapNotNull { primaryIndex[it] }
 
-        val existingEntities = storage.readRecordsAt(offsetsToFetch).mapNotNull { record ->
+        val existingEntities = storage.readRecordsAt(offsetsToFetch).mapNotNull { (_, record) ->
             record.data?.let { decode(it) }
         }.toList()
 
@@ -101,7 +101,7 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
         return sequence {
             try {
                 val records = storage.readRecordsAt(primaryIndex.values)
-                for (record in records) {
+                for ((_, record) in records) {
                     val elem = record.data
                     if (elem != null) {
                         val entity = decode(elem)

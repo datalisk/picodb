@@ -32,15 +32,15 @@ class AppendOnlyLogTest {
         val offset2 = log.append(rec2)
         val offset3 = log.append(rec3)
 
-        val records = log.readRecordsWithOffset().toList()
+        val records = log.readAllRecords().toList()
         assertEquals(3, records.size)
         assertEquals(listOf(Operation.PUT, Operation.PUT, Operation.DELETE), records.map { it.second.op })
         assertEquals(listOf(offset1, offset2, offset3), records.map { it.first })
 
-        // Verify readRecordAt
-        assertEquals(rec1, log.readRecordAt(offset1))
-        assertEquals(rec2, log.readRecordAt(offset2))
-        assertEquals(rec3, log.readRecordAt(offset3))
+        // Verify readRecordsAt
+        assertEquals(rec1, log.readRecordsAt(listOf(offset1)).first().second)
+        assertEquals(rec2, log.readRecordsAt(listOf(offset2)).first().second)
+        assertEquals(rec3, log.readRecordsAt(listOf(offset3)).first().second)
 
         // Cleanup
         Files.deleteIfExists(logPath)
@@ -65,7 +65,7 @@ class AppendOnlyLogTest {
         )
 
         // Read should ignore the last incomplete line
-        val records = log.readRecordsWithOffset().toList()
+        val records = log.readAllRecords().toList()
         assertEquals(1, records.size)
         assertEquals("1", records[0].second.id)
     }
@@ -97,7 +97,7 @@ class AppendOnlyLogTest {
                     data = buildJsonObject { put("n", it + 10) })
             )
         }
-        val records = log.readRecordsWithOffset().toList()
+        val records = log.readAllRecords().toList()
         assertEquals(20, records.size)
     }
 
@@ -116,7 +116,7 @@ class AppendOnlyLogTest {
         log.compact(keepBackups = 2)
 
         // After compaction, only latest PUT for id=1 should remain
-        val records = log.readRecordsWithOffset().toList()
+        val records = log.readAllRecords().toList()
         assertEquals(1, records.size)
         assertEquals("1", records[0].second.id)
         assertEquals(Operation.PUT, records[0].second.op)
@@ -158,7 +158,7 @@ class AppendOnlyLogTest {
         log.appendBatch(records)
 
         // Verify all records exist in order
-        val read = log.readRecordsWithOffset().toList()
+        val read = log.readAllRecords().toList()
         assertEquals(100, read.size)
         for (i in 0 until 100) {
             assertEquals((i + 1).toString(), read[i].second.id)
@@ -167,7 +167,7 @@ class AppendOnlyLogTest {
         // Close and reopen to verify durability
         log.close()
         val log2 = AppendOnlyStorage(dir, entityClassName = "User")
-        val read2 = log2.readRecordsWithOffset().toList()
+        val read2 = log2.readAllRecords().toList()
         assertEquals(100, read2.size)
         assertEquals(read, read2)
     }
@@ -183,7 +183,7 @@ class AppendOnlyLogTest {
         // Close storage and reopen
         log.close()
         val log2 = AppendOnlyStorage(dir, entityClassName = "User")
-        val records = log2.readRecordsWithOffset().toList()
+        val records = log2.readAllRecords().toList()
 
         assertEquals(1, records.size)
         assertEquals("dur1", records[0].second.id)
@@ -205,7 +205,7 @@ class AppendOnlyLogTest {
         corruptedContent[2] = corruptedContent[2].substring(0, corruptedContent[2].length / 2)
         Files.write(logPath, corruptedContent, StandardCharsets.UTF_8)
 
-        val records = log.readRecordsWithOffset().toList()
+        val records = log.readAllRecords().toList()
         assertEquals(1, records.size)
         assertEquals("1", records[0].second.id)
     }
