@@ -5,7 +5,7 @@ import picodb.index.SecondaryIndex
 import java.util.*
 
 /**
- * A TreeMap-based secondary index for range and prefix queries.
+ * A TreeMap-based secondary index for range queries.
  */
 open class SortedIndex<ENTITY : Entity, KEY>(
     private val keyExtractor: (ENTITY) -> KEY?

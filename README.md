@@ -11,7 +11,7 @@ CRUD-focused API for storing Kotlin data classes as JSON documents in an append-
 
 PicoDB is built on a few core principles that define its behavior and suitability for various tasks:
 
-- **Simplicity Above All**: The codebase is kept extremely small and readable, prioritizing long-term maintainability
+- **Simplicity**: The codebase is very small and readable, prioritizing long-term maintainability
   over complex features.
 - **Predictability**: No complex query optimizer or background magic. Performance is consistent and easy to reason
   about.
@@ -64,6 +64,7 @@ Indices are kept entirely in memory for maximum performance and simplicity.
     - `HashIndex`: For exact matches (O(1)).
     - `SortedIndex`: For range queries (O(log N)).
     - `StringSortedIndex`: Specialized for efficient prefix searches (e.g., `startsWith("App")`).
+    - `LatestByDateIndex`: For efficient retrieval of the latest (most recent) entity by a key.
 
 ## Usage Example
 
@@ -85,6 +86,42 @@ val repo = UserRepository(storage)
 repo.put(User("1", "alice@example.com", 30))
 val user = repo.findById("1")
 ```
+
+## Advanced: Temporal Indices with LatestByDateIndex
+
+When working with versioned data in an append-only log, you often need to retrieve the latest version of an entity by a key (e.g., latest stock data for a ticker). Rather than fetching all versions and sorting in-memory, use `LatestByDateIndex` for O(1) lookups:
+
+```kotlin
+@Serializable
+data class MarketData(
+    override val id: String,
+    val ticker: String,
+    val price: Double,
+    @Serializable(with = InstantSerializer::class)
+    val timestamp: Instant
+) : Entity
+
+class MarketDataRepository(storage: AppendOnlyStorage) : BaseRepository<MarketData>(
+    storage = storage,
+    serializer = MarketData.serializer(),
+    secondaryIndices = listOf(
+        LatestByDateIndex(
+            keyExtractor = { it.ticker },
+            dateExtractor = { it.timestamp }
+        )
+    )
+) {
+    suspend fun findLatestForTicker(ticker: String): MarketData? {
+        val latestId = (secondaryIndices[0] as LatestByDateIndex).findLatest(ticker) ?: return null
+        return findById(latestId)
+    }
+}
+```
+
+This approach:
+- Maintains only one entity ID per key (the latest by timestamp)
+- Returns results in O(1) time without loading all historical versions
+- Simplifies temporal queries for versioned data
 
 ## TODOs
 
