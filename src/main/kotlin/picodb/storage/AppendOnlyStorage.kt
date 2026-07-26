@@ -36,7 +36,7 @@ class AppendOnlyStorage(
         private const val NEWLINE = "\n"
     }
 
-    private val path: Path = dirPath / "${entityClassName.lowercase()}.ndjson"
+    private val path = dirPath / "main.ndjson"
     private val mutex = Mutex()
     private val json = Json { encodeDefaults = true }
     private var channel: FileChannel? = null
