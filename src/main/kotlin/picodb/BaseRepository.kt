@@ -23,6 +23,8 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
     private val logger = LoggerFactory.getLogger(javaClass)
     private val primaryIndex: PrimaryIndex
 
+    val entityName = storage.entityClassName
+
     init {
         logger.info("Initializing repository for {}", storage)
 

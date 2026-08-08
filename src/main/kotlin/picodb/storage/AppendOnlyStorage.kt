@@ -27,8 +27,8 @@ import kotlin.io.path.*
  * - **Corruption**: If a malformed line is encountered, the reader logs a warning and stops.
  */
 class AppendOnlyStorage(
-    private val dirPath: Path,
-    private val entityClassName: String,
+    val dirPath: Path,
+    val entityClassName: String,
 ) : Closeable {
     companion object {
         private const val LOG_FORMAT_VERSION = 0
