@@ -22,7 +22,7 @@ class AppendOnlyLogTest {
     fun `append and read records`() = runTest {
         val dir = createTempDirectory("picodb-test-")
         val log = AppendOnlyStorage(dir, entityClassName = "User")
-        val logPath = dir / "user.ndjson"
+        val logPath = dir / "main.ndjson"
 
         val rec1 = LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("name", "Alice") })
         val rec2 = LogRecord(Operation.PUT, id = "2", data = buildJsonObject { put("name", "Bob") })
@@ -51,7 +51,7 @@ class AppendOnlyLogTest {
     fun `test error recovery of appendonlylog`() = runTest {
         val dir = createTempDirectory("picodb-error-recovery-")
         val log = AppendOnlyStorage(dir, entityClassName = "User")
-        val logPath = dir / "user.ndjson"
+        val logPath = dir / "main.ndjson"
 
         val rec1 = LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("name", "Alice") })
         log.append(rec1)
@@ -73,7 +73,7 @@ class AppendOnlyLogTest {
     @Test
     fun `fail to open when file version is newer`() = runTest {
         val dir = createTempDirectory("picodb-version-")
-        val logPath = dir / "user.ndjson"
+        val logPath = dir / "main.ndjson"
         val header = "{" + "\"version\": 1, \"entity\": \"User\"}" + "\n"
         Files.writeString(logPath, header, StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)
         assertThrows(IllegalStateException::class.java) {
@@ -122,7 +122,7 @@ class AppendOnlyLogTest {
         assertEquals(Operation.PUT, records[0].second.op)
 
         // There should be at most 2 backup files
-        val backups = dir.listDirectoryEntries("user.ndjson.*.bak")
+        val backups = dir.listDirectoryEntries("main.ndjson.*.bak")
         // Only one compaction run, so exactly 1 backup is expected
         assertEquals(1, backups.size)
     }
@@ -142,7 +142,7 @@ class AppendOnlyLogTest {
             log.compact(keepBackups = 2)
         }
 
-        val backups = dir.listDirectoryEntries("user.ndjson.*.bak")
+        val backups = dir.listDirectoryEntries("main.ndjson.*.bak")
         assertEquals(2, backups.size)
     }
 
@@ -197,7 +197,7 @@ class AppendOnlyLogTest {
         log.append(LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("v", 1) }))
         log.append(LogRecord(Operation.PUT, id = "2", data = buildJsonObject { put("v", 2) }))
 
-        val logPath = dir / "user.ndjson"
+        val logPath = dir / "main.ndjson"
         val content = Files.readAllLines(logPath, StandardCharsets.UTF_8)
 
         // Corrupt second record line (line 2 is index 2 if line 0 is header)
