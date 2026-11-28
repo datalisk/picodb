@@ -123,6 +123,11 @@ This approach:
 - Returns results in O(1) time without loading all historical versions
 - Simplifies temporal queries for versioned data
 
+## Contributing
+
+Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/), e.g.
+`feat(index): add prefix search to StringSortedIndex` or `build: update to Kotlin 2.4.21`.
+
 ## TODOs
 
 - concurrency: race condition in putAll between append and index updates?
