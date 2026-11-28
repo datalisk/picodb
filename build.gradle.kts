@@ -3,6 +3,8 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+group = "com.datalisk"
+
 repositories {
     mavenCentral()
 }
@@ -10,8 +12,8 @@ repositories {
 dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.core)
-    implementation("org.slf4j:slf4j-api:2.0.17")
-    testImplementation("org.slf4j:slf4j-simple:2.0.17")
+    implementation(libs.slf4j.api)
+    testImplementation(libs.slf4j.simple)
 
     testImplementation(kotlin("test"))
     testImplementation(libs.kotlinx.coroutines.test)
