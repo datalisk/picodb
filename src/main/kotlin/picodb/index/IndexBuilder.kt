@@ -8,11 +8,11 @@ object IndexBuilder {
 
     private val logger = LoggerFactory.getLogger(javaClass)
 
-    fun createPrimaryIndex(
+    fun initPrimaryIndex(
+        index: PrimaryIndex,
         records: Sequence<Pair<Long, LogRecord>>
-    ): PrimaryIndex {
+    ) {
         val startTime = System.currentTimeMillis()
-        val index = PrimaryIndex()
         for ((offset, record) in records) {
             when (record.op) {
                 Operation.PUT -> index.onPut(object : picodb.Entity {
@@ -23,7 +23,6 @@ object IndexBuilder {
         }
         val duration = System.currentTimeMillis() - startTime
         logger.info("Primary index created in {}ms. Indexed live entities: {}", duration, index.size)
-        return index
     }
 
     fun <ENTITY_TYPE : picodb.Entity> initSecondaryIndices(

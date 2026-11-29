@@ -1,5 +1,14 @@
 package picodb
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.single
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -13,6 +22,11 @@ import picodb.storage.Operation
 
 /**
  * Base implementation of [CrudRepository] using JSON serialization.
+ *
+ * Concurrency: writers are serialized by [writeMutex] across append and index update, so indices are updated in
+ * append order. Readers query the thread-safe indices without locking and never wait for a disk write. Each index
+ * is updated on its own, so a reader can see a batch partially applied, or an id in a secondary index that
+ * [findById] no longer or not yet returns.
  */
 abstract class BaseRepository<ENTITY_TYPE : Entity>(
     protected val storage: AppendOnlyStorage,
@@ -21,20 +35,28 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
 ) : CrudRepository<ENTITY_TYPE> {
     protected val json = Json { encodeDefaults = true }
     private val logger = LoggerFactory.getLogger(javaClass)
-    private val primaryIndex: PrimaryIndex
+    private val primaryIndex = PrimaryIndex()
+    private val writeMutex = Mutex()
 
     val entityName = storage.entityClassName
 
-    init {
-        logger.info("Initializing repository for {}", storage)
+    /**
+     * Builds the indices from the storage. Subclasses have a private constructor and call this in their factory,
+     * so that no instance with empty indices escapes.
+     */
+    protected suspend fun open() = writeMutex.withLock {
+        logger.info("Opening repository for {}", storage)
 
-        primaryIndex = IndexBuilder.createPrimaryIndex(storage.readAllRecords())
+        withContext(Dispatchers.IO) {
+            IndexBuilder.initPrimaryIndex(primaryIndex, storage.readAllRecords())
 
-        IndexBuilder.initSecondaryIndices(
-            recordsWithOffset = storage.readRecordsAt(primaryIndex.values),
-            secondaryIndices = secondaryIndices,
-            decoder = ::decode
-        )
+            val liveOffsets = primaryIndex.values.toHashSet()
+            IndexBuilder.initSecondaryIndices(
+                recordsWithOffset = storage.readAllRecords().filter { (offset, _) -> offset in liveOffsets },
+                secondaryIndices = secondaryIndices,
+                decoder = ::decode
+            )
+        }
     }
 
     protected fun decode(elem: JsonElement): ENTITY_TYPE {
@@ -50,17 +72,18 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
 
         val startTime = System.currentTimeMillis()
 
-        val offsets = storage.appendBatch(entities.map { entity ->
-            val elem: JsonElement = json.encodeToJsonElement(serializer, entity)
-            LogRecord(Operation.PUT, id = entity.id, data = elem)
-        })
+        writeMutex.withLock {
+            val offsets = storage.appendBatch(entities.map { entity ->
+                val elem: JsonElement = json.encodeToJsonElement(serializer, entity)
+                LogRecord(Operation.PUT, id = entity.id, data = elem)
+            })
 
-        // update indices
-        for (i in entities.indices) {
-            val e = entities[i]
-            val offset = offsets[i]
-            primaryIndex.onPut(e, offset)
-            for (idx in secondaryIndices) idx.onPut(e, offset)
+            for (i in entities.indices) {
+                val e = entities[i]
+                val offset = offsets[i]
+                primaryIndex.onPut(e, offset)
+                for (idx in secondaryIndices) idx.onPut(e, offset)
+            }
         }
 
         val duration = System.currentTimeMillis() - startTime
@@ -69,7 +92,7 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
 
     override suspend fun findById(id: String): ENTITY_TYPE? {
         val offset = primaryIndex[id] ?: return null
-        val (_, record) = storage.readRecordsAt(listOf(offset)).first()
+        val (_, record) = storage.readRecordsAt(listOf(offset)).single()
         return record.data?.let { decode(it) }
     }
 
@@ -81,39 +104,38 @@ abstract class BaseRepository<ENTITY_TYPE : Entity>(
         if (ids.isEmpty()) return
         logger.debug("DELETE_ALL count={}", ids.size)
 
-        val offsetsToFetch = ids.mapNotNull { primaryIndex[it] }
+        writeMutex.withLock {
+            val offsetsToFetch = ids.mapNotNull { primaryIndex[it] }
 
-        val existingEntities = storage.readRecordsAt(offsetsToFetch).mapNotNull { (_, record) ->
-            record.data?.let { decode(it) }
-        }.toList()
+            val existingEntities = storage.readRecordsAt(offsetsToFetch).mapNotNull { (_, record) ->
+                record.data?.let { decode(it) }
+            }.toList()
 
-        storage.appendBatch(ids.map { id ->
-            LogRecord(Operation.DELETE, id = id, data = null)
-        })
+            storage.appendBatch(ids.map { id ->
+                LogRecord(Operation.DELETE, id = id, data = null)
+            })
 
-        for (e in existingEntities) {
-            primaryIndex.onDelete(e)
-            for (idx in secondaryIndices) idx.onDelete(e)
+            for (e in existingEntities) {
+                primaryIndex.onDelete(e)
+                for (idx in secondaryIndices) idx.onDelete(e)
+            }
         }
     }
 
-    override suspend fun scan(): Sequence<ENTITY_TYPE> {
+    override fun scan(): Flow<ENTITY_TYPE> = flow {
         logger.debug("SCAN start")
-        var yieldCount = 0
-        return sequence {
-            try {
-                val records = storage.readRecordsAt(primaryIndex.values)
-                for ((_, record) in records) {
-                    val elem = record.data
-                    if (elem != null) {
-                        val entity = decode(elem)
-                        yield(entity)
-                        yieldCount++
-                    }
+        var emitCount = 0
+        try {
+            val offsets = primaryIndex.values.toList()
+            storage.readRecordsAt(offsets).collect { (_, record) ->
+                val elem = record.data
+                if (elem != null) {
+                    emit(decode(elem))
+                    emitCount++
                 }
-            } finally {
-                logger.debug("SCAN finish; yielded={}", yieldCount)
             }
+        } finally {
+            logger.debug("SCAN finish; emitted={}", emitCount)
         }
     }
 

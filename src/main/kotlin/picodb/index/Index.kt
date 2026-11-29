@@ -4,6 +4,8 @@ import picodb.Entity
 
 /**
  * Common interface for primary and secondary indices in the repository.
+ *
+ * Implementations must be thread-safe: queries run concurrently with [onPut] and [onDelete] without external locking.
  */
 interface Index<in ENTITY : Entity> {
 

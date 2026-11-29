@@ -2,6 +2,7 @@ package picodb.index.simple
 
 import picodb.Entity
 import picodb.index.SecondaryIndex
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * A secondary index that maintains the latest (most recent) entity for each key,
@@ -29,27 +30,21 @@ class LatestByDateIndex<ENTITY : Entity, KEY : Any, DATE : Comparable<DATE>>(
     /**
      * Maps a grouping key to a pair of (entityId, date) for the latest entity.
      */
-    private val index = mutableMapOf<KEY, Pair<String, DATE>>()
+    private val index = ConcurrentHashMap<KEY, Pair<String, DATE>>()
 
     override fun onPut(entity: ENTITY, offset: Long) {
         val key = keyExtractor(entity)
         val date = dateExtractor(entity)
 
-        val current = index[key]
-        // Update if this is the first entity for this key, or if it has a later date
-        if (current == null || date > current.second) {
-            index[key] = entity.id to date
+        index.compute(key) { _, current ->
+            if (current == null || date > current.second) entity.id to date else current
         }
     }
 
     override fun onDelete(entity: ENTITY) {
         val key = keyExtractor(entity)
-        val current = index[key]
-
         // Only remove if the deleted entity is the current "latest"
-        if (current?.first == entity.id) {
-            index.remove(key)
-        }
+        index.computeIfPresent(key) { _, current -> current.takeUnless { it.first == entity.id } }
     }
 
     /**

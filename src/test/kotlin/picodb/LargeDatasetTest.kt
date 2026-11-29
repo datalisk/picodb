@@ -1,5 +1,6 @@
 package picodb
 
+import kotlinx.coroutines.flow.count
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.Serializable
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -20,8 +21,8 @@ private data class BigEntity(override val id: String, val value: Int) : Entity
 private class BigRepository private constructor(log: AppendOnlyStorage) :
     BaseRepository<BigEntity>(log,emptyList(), BigEntity.serializer()) {
     companion object {
-        fun create(dirPath: Path = Paths.get(".")): BigRepository {
-            return BigRepository(AppendOnlyStorage(dirPath, "BigEntity"))
+        suspend fun open(dirPath: Path = Paths.get(".")): BigRepository {
+            return BigRepository(AppendOnlyStorage.open(dirPath, "BigEntity")).also { it.open() }
         }
     }
 }
@@ -36,7 +37,7 @@ class LargeDatasetTest {
     @BeforeAll
     fun setup() = runTest(timeout = 60.seconds) {
         dir = createTempDirectory("picodb-large-")
-        repo = BigRepository.create(dir)
+        repo = BigRepository.open(dir)
 
         val time = measureTime {
             createDataset()
@@ -84,7 +85,7 @@ class LargeDatasetTest {
         // Close the current repo to ensure all data is flushed and the file is available
         repo.close()
 
-        val newRepo = BigRepository.create(dir)
+        val newRepo = BigRepository.open(dir)
         assertEquals(expectedLiveCount, newRepo.getPrimaryIndexSize())
 
         // Verify a few random lookups on the new repo

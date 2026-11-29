@@ -1,6 +1,9 @@
 package picodb.storage
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -27,7 +30,7 @@ import kotlin.io.path.*
  * - **Corruption**: A torn last line is truncated on open. Any other malformed line fails the read, as it can only
  *   come from external modification of the file.
  */
-class AppendOnlyStorage(
+class AppendOnlyStorage private constructor(
     val dirPath: Path,
     val entityClassName: String,
 ) : Closeable {
@@ -35,6 +38,14 @@ class AppendOnlyStorage(
         private const val LOG_FORMAT_VERSION = 0
         private val CHARSET = StandardCharsets.UTF_8
         private const val NEWLINE = "\n"
+
+        /**
+         * Creates the storage file if missing, otherwise checks its header and truncates a torn tail.
+         */
+        suspend fun open(dirPath: Path, entityClassName: String): AppendOnlyStorage =
+            AppendOnlyStorage(dirPath, entityClassName).also {
+                withContext(Dispatchers.IO) { it.openFile() }
+            }
     }
 
     private val path = dirPath / "main.ndjson"
@@ -43,7 +54,7 @@ class AppendOnlyStorage(
     private var channel: FileChannel? = null
     private val logger = LoggerFactory.getLogger(AppendOnlyStorage::class.java)
 
-    init {
+    private fun openFile() {
         if (!dirPath.exists()) {
             dirPath.createDirectories()
         }
@@ -189,52 +200,42 @@ class AppendOnlyStorage(
      * Reads all records from the storage sequentially, returning their offsets.
      * Throws [IllegalStateException] on a malformed line.
      */
-    fun readAllRecords(): Sequence<Pair<Long, LogRecord>> = readRecords(null)
-
-    /**
-     * Reads multiple records at the given offsets.
-     */
-    fun readRecordsAt(offsets: Iterable<Long>): Sequence<Pair<Long, LogRecord>> = readRecords(offsets)
-
-    private fun readRecords(offsets: Iterable<Long>?): Sequence<Pair<Long, LogRecord>> {
-        if (!path.exists()) return emptySequence()
+    fun readAllRecords(): Sequence<Pair<Long, LogRecord>> {
 
         return sequence {
             FileChannel.open(path, StandardOpenOption.READ).use { ch ->
-                // compute first offset
-                val offsetIterator = offsets?.sorted()?.iterator()
-                var offset: Long? = if (offsetIterator != null) {
-                    if (offsetIterator.hasNext()) offsetIterator.next() else null
-                } else {
-                    // Sequential: start after header
-                    val headerLine = Channels.newReader(ch, CHARSET).buffered().readLine() ?: return@use
-                    headerLine.toByteArray(CHARSET).size + 1L
-                }
-
-                while (offset != null) {
-                    ch.position(offset)
-                    val line = Channels.newReader(ch, CHARSET).buffered().readLine()
-
-                    if (line == null) {
-                        if (offsets != null) throw IllegalStateException("No record at offset $offset")
-                        break
-                    } else {
-                        val record = try {
-                            json.decodeFromString<LogRecord>(line)
-                        } catch (e: Exception) {
-                            throw IllegalStateException("Malformed record at offset $offset in $path", e)
-                        }
-                        yield(offset to record)
-                    }
-
-                    offset = if (offsetIterator != null) {
-                        if (offsetIterator.hasNext()) offsetIterator.next() else null
-                    } else {
-                        offset + line.toByteArray(CHARSET).size + 1L
-                    }
+                val headerLine = readLineAt(ch, 0) ?: return@use
+                var offset = headerLine.toByteArray(CHARSET).size + 1L
+                while (true) {
+                    val line = readLineAt(ch, offset) ?: break
+                    yield(offset to decodeRecord(line, offset))
+                    offset += line.toByteArray(CHARSET).size + 1L
                 }
             }
         }
+    }
+
+    /**
+     * Reads the records at the given offsets in ascending offset order, on [Dispatchers.IO].
+     */
+    fun readRecordsAt(offsets: Collection<Long>): Flow<Pair<Long, LogRecord>> = flow {
+        FileChannel.open(path, StandardOpenOption.READ).use { ch ->
+            for (offset in offsets.sorted()) {
+                val line = readLineAt(ch, offset) ?: throw IllegalStateException("No record at offset $offset in $path")
+                emit(offset to decodeRecord(line, offset))
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private fun readLineAt(ch: FileChannel, offset: Long): String? {
+        ch.position(offset)
+        return Channels.newReader(ch, CHARSET).buffered().readLine()
+    }
+
+    private fun decodeRecord(line: String, offset: Long): LogRecord = try {
+        json.decodeFromString<LogRecord>(line)
+    } catch (e: Exception) {
+        throw IllegalStateException("Malformed record at offset $offset in $path", e)
     }
 
     /**

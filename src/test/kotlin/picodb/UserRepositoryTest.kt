@@ -1,5 +1,7 @@
 package picodb
 
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
@@ -75,15 +77,15 @@ private class UserRepository private constructor(
     }
 
     companion object {
-        fun create(dirPath: Path): UserRepository {
-            val storage = AppendOnlyStorage(dirPath, "User")
+        suspend fun open(dirPath: Path): UserRepository {
+            val storage = AppendOnlyStorage.open(dirPath, "User")
             return UserRepository(
                 storage,
                 HashIndex { it.firstname + "|" + it.lastname },
                 StringSortedIndex { it.lastname },
                 SortedIndex { it.age },
                 LatestByDateIndex({ it.firstname }, { it.createDate })
-            )
+            ).also { it.open() }
         }
     }
 }
@@ -92,7 +94,7 @@ class UserRepositoryTest {
     @Test
     fun `crud actions`() = runTest {
         val dir = createTempDirectory("picodb-user-")
-        val repo = UserRepository.create(dir)
+        val repo = UserRepository.open(dir)
 
         // Create
         repo.put(User("1", "Alice", "Smith", 30, Instant.parse("2024-01-01T10:00:00Z")))
@@ -119,7 +121,7 @@ class UserRepositoryTest {
     @Test
     fun `finder methods using indices`() = runTest {
         val dir = createTempDirectory("picodb-user-index-")
-        val repo = UserRepository.create(dir)
+        val repo = UserRepository.open(dir)
 
         repo.put(User("1", "Alice", "Smith", 30, Instant.parse("2024-01-01T10:00:00Z")))
         repo.put(User("2", "Bob", "Stone", 25, Instant.parse("2024-01-02T10:00:00Z")))
@@ -135,13 +137,13 @@ class UserRepositoryTest {
         val dir = createTempDirectory("picodb-rebuild-")
 
         // Populate
-        val repo1 = UserRepository.create(dir)
+        val repo1 = UserRepository.open(dir)
         repo1.put(User("1", "Alice", "Smith", 30, Instant.parse("2024-01-01T10:00:00Z")))
         repo1.put(User("2", "Bob", "Stone", 25, Instant.parse("2024-01-02T10:00:00Z")))
         repo1.close()
 
         // Restart
-        val repo2 = UserRepository.create(dir)
+        val repo2 = UserRepository.open(dir)
         assertEquals(listOf("1"), repo2.findByFullName("Alice", "Smith").map { it.id })
         assertEquals(listOf("2"), repo2.findByAge(20, 27).map { it.id })
         repo2.close()
@@ -150,7 +152,7 @@ class UserRepositoryTest {
     @Test
     fun `findLatestByFirstName returns the most recently created user with that firstname`() = runTest {
         val dir = createTempDirectory("picodb-latest-")
-        val repo = UserRepository.create(dir)
+        val repo = UserRepository.open(dir)
 
         // Add multiple users with same firstname, different creation dates
         repo.put(User("1", "Alice", "Smith", 30, Instant.parse("2024-01-01T10:00:00Z")))

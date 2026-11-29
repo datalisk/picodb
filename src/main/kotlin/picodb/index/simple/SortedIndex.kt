@@ -2,24 +2,30 @@ package picodb.index.simple
 
 import picodb.Entity
 import picodb.index.SecondaryIndex
-import java.util.*
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentSkipListMap
 
 /**
- * A TreeMap-based secondary index for range queries.
+ * A sorted secondary index for range queries.
+ *
+ * Writes are synchronized because [ConcurrentSkipListMap.compute] is not atomic: concurrent writers could lose an id
+ * from a key's set. Queries don't lock.
  */
 open class SortedIndex<ENTITY : Entity, KEY>(
     private val keyExtractor: (ENTITY) -> KEY?
 ) : SecondaryIndex<ENTITY, KEY> where KEY : Any, KEY : Comparable<KEY> {
 
-    protected val index = TreeMap<KEY, MutableSet<String>>()
+    protected val index = ConcurrentSkipListMap<KEY, MutableSet<String>>()
 
+    @Synchronized
     override fun onPut(entity: ENTITY, offset: Long) {
         val key = keyExtractor(entity)
         if (key != null) {
-            index.getOrPut(key) { mutableSetOf() }.add(entity.id)
+            index.getOrPut(key) { ConcurrentHashMap.newKeySet() }.add(entity.id)
         }
     }
 
+    @Synchronized
     override fun onDelete(entity: ENTITY) {
         val key = keyExtractor(entity)
         if (key != null) {

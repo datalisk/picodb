@@ -1,5 +1,6 @@
 package picodb
 
+import kotlinx.coroutines.flow.Flow
 import java.io.Closeable
 
 /**
@@ -7,7 +8,7 @@ import java.io.Closeable
  *
  * Design constraints:
  * - Last-write-wins: for a given `id`, the most recently stored entity defines the current state.
- * - Single-process: concurrency and multi-process access are out of scope.
+ * - Single-process: safe for concurrent use within one process; multi-process access is out of scope.
  * - Simple and predictable: provides basic storage and retrieval without complex query logic.
  */
 interface CrudRepository<T : Entity> : Closeable {
@@ -41,8 +42,8 @@ interface CrudRepository<T : Entity> : Closeable {
     suspend fun deleteAll(ids: List<String>)
 
     /**
-     * Stream all current entities as a [Sequence].
+     * Stream all current entities. The set of entities is fixed when collection starts.
      */
-    suspend fun scan(): Sequence<T>
+    fun scan(): Flow<T>
 }
 

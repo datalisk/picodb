@@ -1,13 +1,14 @@
 package picodb.index
 
 import picodb.Entity
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * The primary index that maps entity ID to a single storage offset.
  */
 class PrimaryIndex : Index<Entity> {
 
-    private val index = mutableMapOf<String, Long>()
+    private val index = ConcurrentHashMap<String, Long>()
 
     override fun onPut(entity: Entity, offset: Long) {
         index[entity.id] = offset
