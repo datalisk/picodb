@@ -24,7 +24,8 @@ import kotlin.io.path.*
  * - **Append-only**: All operations (PUT, DELETE) are appended to the end of the storage. The final state of an entity is determined by its last occurrence in the storage.
  * - **Durability**: Every record or batch is followed by an explicit `fsync` (`channel.force(true)`).
  * - **Compaction**: Uses a write-ahead temp file and atomic moves to ensure consistency.
- * - **Corruption**: If a malformed line is encountered, the reader logs a warning and stops.
+ * - **Corruption**: A torn last line is truncated on open. Any other malformed line fails the read, as it can only
+ *   come from external modification of the file.
  */
 class AppendOnlyStorage(
     val dirPath: Path,
@@ -70,6 +71,41 @@ class AppendOnlyStorage(
                     logger.warn("Failed to parse header for {}: {}", path, e.message)
                     throw IllegalStateException("Malformed storage header in $path", e)
                 }
+            }
+            truncateTornTail()
+        }
+    }
+
+    /**
+     * Reads backwards from the end of the file to the last `\n` and cuts off anything after it, logging a warning.
+     * A complete last line is left untouched.
+     *
+     * A crash during [appendBatch] can leave an unterminated last line. Later appends would be glued onto it,
+     * so it is removed before the first append.
+     */
+    private fun truncateTornTail() {
+        FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE).use { ch ->
+            val size = ch.size()
+            val buffer = ByteBuffer.allocate(8192)
+            var end = size
+            while (end > 0) {
+                val start = maxOf(0, end - buffer.capacity())
+                buffer.clear().limit((end - start).toInt())
+                while (buffer.hasRemaining()) {
+                    if (ch.read(buffer, start + buffer.position()) < 0) break
+                }
+                for (i in buffer.position() - 1 downTo 0) {
+                    if (buffer.get(i) == '\n'.code.toByte()) {
+                        val validSize = start + i + 1
+                        if (validSize < size) {
+                            logger.warn("Truncating torn tail of {}: {} bytes after offset {}", path, size - validSize, validSize)
+                            ch.truncate(validSize)
+                            ch.force(true)
+                        }
+                        return
+                    }
+                }
+                end = start
             }
         }
     }
@@ -151,7 +187,7 @@ class AppendOnlyStorage(
 
     /**
      * Reads all records from the storage sequentially, returning their offsets.
-     * Stops and logs a warning if a corrupted or incomplete line is encountered.
+     * Throws [IllegalStateException] on a malformed line.
      */
     fun readAllRecords(): Sequence<Pair<Long, LogRecord>> = readRecords(null)
 
@@ -186,8 +222,7 @@ class AppendOnlyStorage(
                         val record = try {
                             json.decodeFromString<LogRecord>(line)
                         } catch (e: Exception) {
-                            logger.error("Failed to decode record at offset {}: {}", offset, e.message)
-                            if (offsets != null) throw e else break
+                            throw IllegalStateException("Malformed record at offset $offset in $path", e)
                         }
                         yield(offset to record)
                     }

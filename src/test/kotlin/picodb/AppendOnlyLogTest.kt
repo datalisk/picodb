@@ -48,15 +48,14 @@ class AppendOnlyLogTest {
     }
 
     @Test
-    fun `test error recovery of appendonlylog`() = runTest {
+    fun `torn tail is truncated on open and later appends are readable`() = runTest {
         val dir = createTempDirectory("picodb-error-recovery-")
         val log = AppendOnlyStorage(dir, entityClassName = "User")
         val logPath = dir / "main.ndjson"
 
-        val rec1 = LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("name", "Alice") })
-        log.append(rec1)
+        log.append(LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("name", "Alice") }))
+        log.close()
 
-        // Manually append an incomplete line
         Files.writeString(
             logPath,
             "{\"op\": \"PUT\", \"id\": \"2\", ",
@@ -64,10 +63,10 @@ class AppendOnlyLogTest {
             StandardOpenOption.APPEND
         )
 
-        // Read should ignore the last incomplete line
-        val records = log.readAllRecords().toList()
-        assertEquals(1, records.size)
-        assertEquals("1", records[0].second.id)
+        val log2 = AppendOnlyStorage(dir, entityClassName = "User")
+        log2.append(LogRecord(Operation.PUT, id = "3", data = buildJsonObject { put("name", "Carol") }))
+
+        assertEquals(listOf("1", "3"), log2.readAllRecords().map { it.second.id }.toList())
     }
 
     @Test
@@ -190,23 +189,23 @@ class AppendOnlyLogTest {
     }
 
     @Test
-    fun `corruption handling logs warning and stops reading`() = runTest {
+    fun `malformed line in the middle fails the read`() = runTest {
         val dir = createTempDirectory("picodb-corruption-")
         val log = AppendOnlyStorage(dir, entityClassName = "User")
 
         log.append(LogRecord(Operation.PUT, id = "1", data = buildJsonObject { put("v", 1) }))
         log.append(LogRecord(Operation.PUT, id = "2", data = buildJsonObject { put("v", 2) }))
+        log.append(LogRecord(Operation.PUT, id = "3", data = buildJsonObject { put("v", 3) }))
+        log.close()
 
         val logPath = dir / "main.ndjson"
-        val content = Files.readAllLines(logPath, StandardCharsets.UTF_8)
+        val lines = Files.readAllLines(logPath, StandardCharsets.UTF_8).toMutableList()
+        lines[2] = lines[2].substring(0, lines[2].length / 2)
+        Files.write(logPath, lines, StandardCharsets.UTF_8)
 
-        // Corrupt second record line (line 2 is index 2 if line 0 is header)
-        val corruptedContent = content.toMutableList()
-        corruptedContent[2] = corruptedContent[2].substring(0, corruptedContent[2].length / 2)
-        Files.write(logPath, corruptedContent, StandardCharsets.UTF_8)
-
-        val records = log.readAllRecords().toList()
-        assertEquals(1, records.size)
-        assertEquals("1", records[0].second.id)
+        val log2 = AppendOnlyStorage(dir, entityClassName = "User")
+        assertThrows(IllegalStateException::class.java) {
+            log2.readAllRecords().toList()
+        }
     }
 }
